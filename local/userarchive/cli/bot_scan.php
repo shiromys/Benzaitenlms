@@ -136,7 +136,7 @@ foreach ($users as $u) {
     }
 
     // Signal: disposable email domain.
-    $emaildomain = strtolower(trim(strrchr($u->email, '@') ?: ''), '@');
+    $emaildomain = strtolower(trim(strrchr($u->email, '@') ?: '', '@'));
     if ($emaildomain && in_array($emaildomain, $disposabledomains, true)) {
         $score += 25;
         $flags[] = 'disposable_email_domain';
