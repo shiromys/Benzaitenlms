@@ -55,7 +55,7 @@
         <FIELD NAME="environment" TYPE="char" LENGTH="20" NOTNULL="true" DEFAULT="staging" COMMENT="staging or production"/>
         <FIELD NAME="keyhash" TYPE="char" LENGTH="64" NOTNULL="true" COMMENT="sha256 hex digest of the raw key; the raw key itself is never stored"/>
         <FIELD NAME="keyprefix" TYPE="char" LENGTH="16" NOTNULL="true" COMMENT="First characters of the raw key, shown in the admin UI so a key can be identified without re-displaying the secret"/>
-        <FIELD NAME="scope" TYPE="char" LENGTH="20" NOTNULL="true" DEFAULT="support" COMMENT="Reserved for future scopes; currently always 'support'"/>
+        <FIELD NAME="scope" TYPE="char" LENGTH="100" NOTNULL="true" DEFAULT="support" COMMENT="Reserved for future scopes; currently always 'support'"/>
         <FIELD NAME="ipallowlist" TYPE="char" LENGTH="1000" NOTNULL="false" COMMENT="Comma-separated list of allowed caller IPs; empty = not enforced"/>
         <FIELD NAME="revoked" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0"/>
         <FIELD NAME="createdby" TYPE="int" LENGTH="10" NOTNULL="true"/>
