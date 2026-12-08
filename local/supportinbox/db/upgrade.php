@@ -169,7 +169,23 @@ function xmldb_local_supportinbox_upgrade($oldversion) {
         }
         $tickets->close();
 
-        upgrade_plugin_savepoint(true, 2026111910, 'local', 'supportinbox');
+                upgrade_plugin_savepoint(true, 2026111910, 'local', 'supportinbox');
+    }
+
+    // Nexus v2.1: an api key can now hold a combination of scopes
+    // (support, billing:read, activity:read) instead of always just
+    // 'support'. Existing keys keep working unchanged - their stored
+    // value 'support' is already a valid one-item scope list - this
+    // just widens the column so a key can hold more than one.
+    if ($oldversion < 2026120800) {
+
+        $table = new xmldb_table('local_supportinbox_apikeys');
+        $field = new xmldb_field('scope', XMLDB_TYPE_CHAR, '100', null, XMLDB_NOTNULL, null, 'support', 'keyprefix');
+        if ($dbman->field_exists($table, $field)) {
+            $dbman->change_field_precision($table, $field);
+        }
+
+        upgrade_plugin_savepoint(true, 2026120800, 'local', 'supportinbox');
     }
 
     return true;

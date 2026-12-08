@@ -11,6 +11,17 @@ defined('MOODLE_INTERNAL') || die();
  * compatibility with index.php/reply.php/resolve.php. This class is the
  * single place that translates those to/from the Nexus spec's enum
  * (open, pending, resolved, closed) - see map_status_out()/map_status_in().
+ *
+ * Scope note (Nexus spec v3, section 2): a key can hold any combination of
+ * support, billing:read, activity:read. require_scope() is called at the
+ * top of each route group in dispatch() and returns a 403 before the
+ * handler runs if the authenticated key isn't scoped for it.
+ *
+ * Known limitation: local_supportinbox_messages (the ticket table) has no
+ * Moodle userid column - tickets come from an open contact form and are
+ * keyed by email, not by account. So Ticket.user_id below is the email
+ * address, not a /users/{id}-style Moodle id. Worth raising with the Nexus
+ * team; not something introduced by this file, just surfaced by it.
  */
 class support_api {
 
@@ -33,7 +44,11 @@ class support_api {
         // /health is the one route that doesn't require a key, so monitoring
         // can hit it without provisioning a credential.
         if ($method === 'GET' && ($segments === [] || $segments === ['health'])) {
-            self::respond(200, ['status' => 'ok', 'time' => self::iso8601(time())]);
+            self::respond(200, [
+                'status' => 'ok',
+                'time' => self::iso8601(time()),
+                'capabilities' => self::capabilities(),
+            ]);
             return;
         }
 
@@ -66,7 +81,19 @@ class support_api {
     protected static function dispatch(string $method, array $segments): array {
         $root = $segments[0] ?? '';
 
+        // Unscoped (any valid key may call these): the app describing
+        // itself, and a simple operational-state check.
+        if ($root === 'manifest' && count($segments) === 1 && $method === 'GET') {
+            return self::manifest();
+        }
+        if ($root === 'status' && count($segments) === 1 && $method === 'GET') {
+            return self::status();
+        }
+
         if ($root === 'tickets') {
+            if (($err = self::require_scope('support')) !== null) {
+                return $err;
+            }
             if (count($segments) === 1 && $method === 'GET') {
                 return self::list_tickets();
             }
@@ -82,6 +109,30 @@ class support_api {
         }
 
         if ($root === 'users') {
+            // billing:read and activity:read are their own scopes, checked
+            // before the shared 'support' check below.
+            if (count($segments) === 3 && $segments[2] === 'activity' && $method === 'GET') {
+                if (($err = self::require_scope('activity:read')) !== null) {
+                    return $err;
+                }
+                return self::get_user_activity((int)$segments[1]);
+            }
+            if (count($segments) === 3 && $segments[2] === 'billing' && $method === 'GET') {
+                if (($err = self::require_scope('billing:read')) !== null) {
+                    return $err;
+                }
+                return self::get_user_billing((int)$segments[1]);
+            }
+            if (count($segments) === 4 && $segments[2] === 'billing' && $segments[3] === 'events' && $method === 'GET') {
+                if (($err = self::require_scope('billing:read')) !== null) {
+                    return $err;
+                }
+                return self::get_user_billing_events((int)$segments[1]);
+            }
+
+            if (($err = self::require_scope('support')) !== null) {
+                return $err;
+            }
             if (count($segments) === 1 && $method === 'GET') {
                 return self::list_users();
             }
@@ -91,8 +142,8 @@ class support_api {
             if (count($segments) === 3 && $segments[2] === 'tickets' && $method === 'GET') {
                 return self::get_user_tickets((int)$segments[1]);
             }
-            if (count($segments) === 3 && $segments[2] === 'activity' && $method === 'GET') {
-                return self::get_user_activity((int)$segments[1]);
+            if (count($segments) === 3 && $segments[2] === 'sections' && $method === 'GET') {
+                return self::get_user_sections((int)$segments[1]);
             }
             if (count($segments) === 3 && $segments[2] === 'actions' && $method === 'POST') {
                 return self::post_user_action((int)$segments[1]);
@@ -102,7 +153,19 @@ class support_api {
         return [404, ['error' => ['code' => 'not_found', 'message' => 'No such endpoint.']]];
     }
 
-    // ------------------------------------------------------------------
+    /**
+     * @return array|null a 403 response if the current key lacks $scope, else null
+     */
+    protected static function require_scope(string $scope): ?array {
+        if (!api_key_manager::has_scope(self::$apikey, $scope)) {
+            return [403, ['error' => [
+                'code' => 'forbidden_scope',
+                'message' => "This key is not scoped for '{$scope}'.",
+            ]]];
+        }
+        return null;
+    }
+        // ------------------------------------------------------------------
     // Auth, rate limiting, idempotency
     // ------------------------------------------------------------------
 
@@ -244,8 +307,7 @@ class support_api {
         }
         return [200, $result];
     }
-
-    protected static function get_ticket(int $id): array {
+        protected static function get_ticket(int $id): array {
         global $DB;
         $ticket = $DB->get_record('local_supportinbox_messages', ['id' => $id]);
         if (!$ticket) {
@@ -380,3 +442,476 @@ class support_api {
             CURLOPT_POSTFIELDS => json_encode($payload),
             CURLOPT_HTTPHEADER => [
                 'Authorization: Bearer ' . $apikey,
+                'Content-Type: application/json',
+            ],
+            CURLOPT_TIMEOUT => 10,
+        ]);
+        $response = curl_exec($ch);
+        $httpcode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlerror = curl_error($ch);
+        curl_close($ch);
+
+        if ($curlerror || $httpcode < 200 || $httpcode >= 300) {
+            error_log('local_supportinbox support_api: Resend send failed - ' . ($curlerror ?: "HTTP {$httpcode}: {$response}"));
+            return false;
+        }
+        return true;
+    }
+        // ------------------------------------------------------------------
+    // Users
+    // ------------------------------------------------------------------
+
+    protected static function list_users(): array {
+        global $DB;
+
+        $limit = min(self::MAX_PAGE_SIZE, max(1, (int)(self::query('limit') ?: self::DEFAULT_PAGE_SIZE)));
+        $cursor = self::query('cursor');
+        $email = self::query('email');
+        $q = self::query('q');
+
+        $where = ['deleted = 0'];
+        $params = [];
+
+        if ($cursor !== null && $cursor !== '') {
+            $where[] = 'id < ?';
+            $params[] = (int)$cursor;
+        }
+        if ($email) {
+            $where[] = 'email = ?';
+            $params[] = $email;
+        } else if ($q) {
+            $where[] = '(' . $DB->sql_like('email', '?', false) . ' OR ' . $DB->sql_like('firstname', '?', false) . ' OR ' . $DB->sql_like('lastname', '?', false) . ')';
+            $like = '%' . $DB->sql_like_escape($q) . '%';
+            $params[] = $like;
+            $params[] = $like;
+            $params[] = $like;
+        }
+
+        $sql = "SELECT * FROM {user} WHERE " . implode(' AND ', $where) . " ORDER BY id DESC";
+        $rows = $DB->get_records_sql($sql, $params, 0, $limit + 1);
+        $rows = array_values($rows);
+
+        $hasmore = count($rows) > $limit;
+        $rows = array_slice($rows, 0, $limit);
+
+        $result = ['items' => array_map([self::class, 'user_to_nexus'], $rows)];
+        if ($hasmore) {
+            $result['next_cursor'] = (string)end($rows)->id;
+        }
+        return [200, $result];
+    }
+
+    protected static function get_user(int $id): array {
+        global $DB;
+        $user = $DB->get_record('user', ['id' => $id, 'deleted' => 0]);
+        if (!$user) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+        return [200, self::user_to_nexus($user)];
+    }
+
+    protected static function get_user_tickets(int $id): array {
+        global $DB;
+        $user = $DB->get_record('user', ['id' => $id, 'deleted' => 0]);
+        if (!$user) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $limit = min(self::MAX_PAGE_SIZE, max(1, (int)(self::query('limit') ?: self::DEFAULT_PAGE_SIZE)));
+        $cursor = self::query('cursor');
+
+        // Tickets have no userid column (see class docblock) - matched by
+        // email, which is the best available link between the two tables.
+        $where = ['email = ?'];
+        $params = [$user->email];
+        if ($cursor !== null && $cursor !== '') {
+            $where[] = 'id < ?';
+            $params[] = (int)$cursor;
+        }
+        $sql = "SELECT * FROM {local_supportinbox_messages} WHERE " . implode(' AND ', $where) . " ORDER BY id DESC";
+        $rows = $DB->get_records_sql($sql, $params, 0, $limit + 1);
+        $rows = array_values($rows);
+
+        $hasmore = count($rows) > $limit;
+        $rows = array_slice($rows, 0, $limit);
+
+        $result = ['items' => array_map([self::class, 'ticket_to_nexus'], $rows)];
+        if ($hasmore) {
+            $result['next_cursor'] = (string)end($rows)->id;
+        }
+        return [200, $result];
+    }
+
+    protected static function post_user_action(int $id): array {
+        global $DB, $CFG;
+        $user = $DB->get_record('user', ['id' => $id, 'deleted' => 0]);
+        if (!$user) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $input = self::json_body();
+        $action = $input['action'] ?? null;
+
+        if ($action === 'resend_verification') {
+            if (!empty($user->confirmed)) {
+                return [400, ['error' => ['code' => 'bad_request', 'message' => 'User is already confirmed.']]];
+            }
+            require_once($CFG->dirroot . '/login/lib.php');
+            send_confirmation_email($user);
+            return [200, ['status' => 'sent']];
+        }
+
+        if ($action === 'send_password_reset') {
+            // Not wired up yet: Moodle's core reset flow needs a verified,
+            // tested call (secret hash + email template) rather than a
+            // guessed function name in a file that runs unauthenticated
+            // against production. Flagging rather than risking a bad send.
+            return [501, ['error' => ['code' => 'not_implemented', 'message' => 'send_password_reset is not wired up yet.']]];
+        }
+
+        return [400, ['error' => ['code' => 'bad_request', 'message' => 'action must be one of: resend_verification, send_password_reset.']]];
+    }
+        // ------------------------------------------------------------------
+    // Activity (Nexus v3 section 3/4/7) - sourced from Moodle's own
+    // standard log store, mapped to a small, curated, safe event list.
+    // ------------------------------------------------------------------
+
+    protected static function get_user_activity(int $userid): array {
+        global $DB;
+
+        if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $limit = min(self::MAX_PAGE_SIZE, max(1, (int)(self::query('limit') ?: self::DEFAULT_PAGE_SIZE)));
+        $cursor = self::query('cursor');
+        $type = self::query('type');
+        $since = self::query('since');
+        $until = self::query('until');
+
+        // Section 7: "return at most the last 12 months" - and make the
+        // window itself configurable without a code change.
+        $retentionmonths = min(12, max(1, (int)(get_config('local_supportinbox', 'activity_retention_months') ?: 12)));
+        $floor = time() - ($retentionmonths * 30 * 86400);
+
+        $fromts = $floor;
+        if ($since) {
+            $ts = strtotime($since);
+            if ($ts !== false && $ts > $fromts) {
+                $fromts = $ts;
+            }
+        }
+        $untilts = $until ? strtotime($until) : null;
+
+        // Curated event -> (spec type, safe plain-English summary). Only
+        // these event types are ever surfaced; everything else Moodle logs
+        // is left out rather than dumped raw, per section 7's "no private
+        // content" rule and section 4's "agree the list of event types".
+        $safe = [
+            '\core\event\user_loggedin'     => ['type' => 'sign_in',        'summary' => 'Signed in', 'outcome' => 'success'],
+            '\core\event\user_login_failed' => ['type' => 'sign_in_failed', 'summary' => 'Failed sign-in attempt', 'outcome' => 'failed'],
+            '\core\event\user_created'      => ['type' => 'signup',         'summary' => 'Account created', 'outcome' => 'success'],
+            '\core\event\course_viewed'     => ['type' => 'action',         'summary' => 'Viewed a course', 'outcome' => 'success'],
+        ];
+
+        $eventnames = array_keys($safe);
+        if ($type) {
+            $eventnames = array_keys(array_filter($safe, function ($meta) use ($type) {
+                return $meta['type'] === $type;
+            }));
+            if (empty($eventnames)) {
+                return [200, ['items' => []]];
+            }
+        }
+
+        list($insql, $inparams) = $DB->get_in_or_equal($eventnames, SQL_PARAMS_NAMED, 'ev');
+
+        $sql = "SELECT id, eventname, timecreated
+                  FROM {logstore_standard_log}
+                 WHERE userid = :userid AND timecreated >= :floor AND eventname {$insql}";
+        $params = array_merge(['userid' => $userid, 'floor' => $fromts], $inparams);
+
+        if ($untilts) {
+            $sql .= " AND timecreated <= :until";
+            $params['until'] = $untilts;
+        }
+        if ($cursor !== null && $cursor !== '') {
+            $sql .= " AND id < :cursor";
+            $params['cursor'] = (int)$cursor;
+        }
+        $sql .= " ORDER BY id DESC";
+
+        $rows = $DB->get_records_sql($sql, $params, 0, $limit + 1);
+        $rows = array_values($rows);
+        $hasmore = count($rows) > $limit;
+        $rows = array_slice($rows, 0, $limit);
+
+        $items = [];
+        foreach ($rows as $row) {
+            $meta = $safe[$row->eventname];
+            $items[] = [
+                'id' => 'log_' . $row->id,
+                'type' => $meta['type'],
+                'occurred_at' => self::iso8601($row->timecreated),
+                'summary' => $meta['summary'],
+                'area' => null,
+                'outcome' => $meta['outcome'],
+                'device' => null,
+                'country' => null,
+            ];
+        }
+
+        $result = ['items' => $items];
+        if ($hasmore) {
+            $result['next_cursor'] = (string)end($rows)->id;
+        }
+        return [200, $result];
+    }
+
+    // ------------------------------------------------------------------
+    // Billing (Nexus v3 section 3/4/7) - NOT YET IMPLEMENTED.
+    //
+    // local/quickbuy is the plugin that actually handles purchases, and it
+    // is installed through Site administration > Plugins, not committed to
+    // this git repo, so its table/data model isn't available here to map
+    // from. Both handlers return 501 until that's retrieved from the live
+    // server and the mapping is written. capabilities()/manifest() report
+    // billing: false to match, so the Nexus knows not to show the tab yet.
+    // ------------------------------------------------------------------
+
+    protected static function get_user_billing(int $userid): array {
+        return [501, ['error' => ['code' => 'not_implemented', 'message' => "Billing data isn't wired up yet (pending local/quickbuy's schema). See GET /health capabilities.billing."]]];
+    }
+
+    protected static function get_user_billing_events(int $userid): array {
+        return [501, ['error' => ['code' => 'not_implemented', 'message' => "Billing events aren't wired up yet (pending local/quickbuy's schema). See GET /health capabilities.billing."]]];
+    }
+
+    // ------------------------------------------------------------------
+    // Sections (Nexus v3 section 9) - Benzaiten's own per-user data,
+    // described in the standard table/summary/timeline/metrics layout.
+    // ------------------------------------------------------------------
+
+    protected static function get_user_sections(int $userid): array {
+        global $DB;
+
+        if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $courses = enrol_get_users_courses($userid, true, ['id', 'fullname']);
+
+        $enrolmentrows = [];
+        $progressrows = [];
+        foreach ($courses as $course) {
+            $enroldate = $DB->get_field_sql(
+                "SELECT MIN(ue.timestart)
+                   FROM {user_enrolments} ue
+                   JOIN {enrol} e ON e.id = ue.enrolid
+                  WHERE ue.userid = ? AND e.courseid = ? AND ue.timestart > 0",
+                [$userid, $course->id]
+            );
+
+            $enrolmentrows[] = [
+                'course' => $course->fullname,
+                'access' => 'enrolled',
+                'started' => $enroldate ? self::iso8601($enroldate) : null,
+            ];
+
+            $percent = null;
+            if (class_exists('\core_completion\progress')) {
+                $percent = \core_completion\progress::get_course_progress_percentage($course, $userid);
+            }
+            $progressrows[] = [
+                'course' => $course->fullname,
+                'percent_complete' => $percent !== null ? round($percent) . '%' : 'n/a',
+            ];
+        }
+
+        return [200, ['sections' => [
+            [
+                'id' => 'enrollments',
+                'title' => 'Course access and enrollments',
+                'layout' => 'table',
+                'admin_url' => null,
+                'data' => [
+                    'columns' => [
+                        ['key' => 'course', 'label' => 'Course'],
+                        ['key' => 'access', 'label' => 'Access'],
+                        ['key' => 'started', 'label' => 'Started'],
+                    ],
+                    'rows' => $enrolmentrows,
+                ],
+            ],
+            [
+                'id' => 'progress',
+                'title' => 'Progress',
+                'layout' => 'table',
+                'admin_url' => null,
+                'data' => [
+                    'columns' => [
+                        ['key' => 'course', 'label' => 'Course'],
+                        ['key' => 'percent_complete', 'label' => 'Percent complete'],
+                    ],
+                    'rows' => $progressrows,
+                ],
+            ],
+        ]]];
+    }
+        // ------------------------------------------------------------------
+    // Manifest, status, capabilities (Nexus v3 sections 3 and 9)
+    // ------------------------------------------------------------------
+
+    protected static function capabilities(): array {
+        return [
+            'billing' => false,  // see get_user_billing() - pending local/quickbuy's schema
+            'activity' => true,
+            'sections' => true,
+            'actions' => true,   // partial: resend_verification only, see post_user_action()
+        ];
+    }
+
+    protected static function manifest(): array {
+        global $CFG;
+        return [200, [
+            'app_name' => 'Benzaiten LMS',
+            'category' => 'learning',
+            'user_label' => 'student',
+            'spec_version' => '1',
+            'capabilities' => self::capabilities(),
+            'sections' => [
+                ['id' => 'enrollments', 'title' => 'Course access and enrollments', 'layout' => 'table'],
+                ['id' => 'progress', 'title' => 'Progress', 'layout' => 'table'],
+            ],
+            'ticket_categories' => [],
+            'admin_url' => $CFG->wwwroot . '/admin/',
+            'status_page_url' => null,
+        ]];
+    }
+
+    protected static function status(): array {
+        // No outage-detection system exists yet; always reporting
+        // operational is honest only as far as "nothing is currently
+        // monitoring for degraded/outage states". Worth revisiting once
+        // there's a real signal (uptime check, error-rate alert, etc).
+        return [200, [
+            'state' => 'operational',
+            'message' => '',
+            'updated_at' => self::iso8601(time()),
+        ]];
+    }
+
+    // ------------------------------------------------------------------
+    // Shape mappers
+    // ------------------------------------------------------------------
+
+    protected static function ticket_to_nexus(\stdClass $ticket): array {
+        return [
+            'id' => (string)$ticket->id,
+            'subject' => $ticket->subject ?: '(no subject)',
+            'status' => self::map_status_out($ticket->status),
+            'priority' => $ticket->priority ?: 'normal',
+            'channel' => self::map_channel_out($ticket->source),
+            'user_id' => $ticket->email,
+            'user_email' => $ticket->email,
+            'assignee' => $ticket->assignee ?: null,
+            'created_at' => self::iso8601($ticket->timecreated),
+            'updated_at' => self::iso8601($ticket->timemodified),
+            'last_message_preview' => mb_substr(strip_tags((string)$ticket->message), 0, 200),
+        ];
+    }
+
+    protected static function thread_to_nexus(int $ticketid): array {
+        global $DB;
+        $rows = $DB->get_records('local_supportinbox_thread', ['ticketid' => $ticketid], 'timecreated ASC');
+        return array_values(array_map(function ($row) {
+            return self::message_to_nexus($row);
+        }, $rows));
+    }
+
+    protected static function message_to_nexus(\stdClass $message): array {
+        return [
+            'id' => (string)$message->id,
+            'ticket_id' => (string)$message->ticketid,
+            'type' => $message->type,
+            'author' => $message->author,
+            'body_text' => $message->body_text,
+            'body_html' => $message->body_html,
+            'attachments' => [],
+            'created_at' => self::iso8601($message->timecreated),
+        ];
+    }
+
+    protected static function user_to_nexus(\stdClass $user): array {
+        global $CFG;
+        return [
+            'id' => (string)$user->id,
+            'name' => fullname($user),
+            'email' => $user->email,
+            // No confirmed plan/billing source yet - see get_user_billing().
+            'plan' => 'n/a',
+            'account_status' => !empty($user->suspended) ? 'suspended' : 'active',
+            'created_at' => self::iso8601($user->timecreated),
+            'last_active_at' => $user->lastaccess ? self::iso8601($user->lastaccess) : null,
+            'admin_url' => $CFG->wwwroot . '/user/editadvanced.php?id=' . $user->id . '&course=1',
+            'email_verified' => (bool)$user->confirmed,
+        ];
+    }
+
+    protected static function map_status_out(string $internal): string {
+        static $map = ['new' => 'open', 'replied' => 'pending', 'resolved' => 'resolved', 'closed' => 'closed'];
+        return $map[$internal] ?? 'open';
+    }
+
+    protected static function map_status_in(string $external): ?string {
+        static $map = ['open' => 'new', 'pending' => 'replied', 'resolved' => 'resolved', 'closed' => 'closed'];
+        return $map[$external] ?? null;
+    }
+
+    protected static function map_channel_out(string $internal): string {
+        static $map = ['contact_form' => 'form', 'direct_mail' => 'email', 'api' => 'in_app'];
+        return $map[$internal] ?? 'form';
+    }
+
+    // ------------------------------------------------------------------
+    // Request/response helpers
+    // ------------------------------------------------------------------
+
+    protected static function header(string $name): ?string {
+        $key = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+        return $_SERVER[$key] ?? null;
+    }
+
+    protected static function query(string $name): ?string {
+        return isset($_GET[$name]) ? (string)$_GET[$name] : null;
+    }
+
+    protected static function raw_body(): string {
+        static $body = null;
+        if ($body === null) {
+            $body = file_get_contents('php://input') ?: '';
+        }
+        return $body;
+    }
+
+    protected static function json_body(): ?array {
+        $raw = self::raw_body();
+        if ($raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    protected static function respond(int $status, array $body, bool $exit = true): void {
+        http_response_code($status);
+        echo json_encode($body);
+        if ($exit) {
+            exit;
+        }
+    }
+
+    protected static function iso8601(int $timestamp): string {
+        return gmdate('Y-m-d\TH:i:s\Z', $timestamp);
+    }
+}

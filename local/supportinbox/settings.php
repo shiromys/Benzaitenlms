@@ -15,6 +15,16 @@ if ($hassiteconfig) {
         'Must be Resend-verified, e.g. info@benzaitenlms.com', '', PARAM_EMAIL
     ));
 
+    // Nexus v3 section 7: "Build the since and until filters so the period
+    // can be set without a code change, and return at most the last 12
+    // months." get_user_activity() reads this and clamps it to 12 anyway,
+    // so a bad value here can't accidentally over-share.
+    $settings->add(new admin_setting_configtext(
+        'local_supportinbox/activity_retention_months', 'Activity history retention (months)',
+        'How far back GET /users/{id}/activity will look. Clamped to a maximum of 12 regardless of this value.',
+        '12', PARAM_INT
+    ));
+
         // Top-level "Support" tab in Site administration, placed right after Users
     // (so it sits next to Users/Courses/Grades/... instead of being buried
     // under Local plugins).

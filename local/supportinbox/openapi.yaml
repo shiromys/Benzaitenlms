@@ -1,0 +1,396 @@
+openapi: 3.0.3
+info:
+  title: Benzaiten LMS — Support API
+  description: >
+    Implements the Application Nexus Integration Spec for App Teams, v3
+    (Dec 8, 2026). A key is scoped to one or more of: support (tickets,
+    messages, basic user info, replies, status changes), billing:read
+    (billing summary and billing events — NOT YET IMPLEMENTED, see the
+    billing endpoints below), activity:read (user activity timeline).
+    Every call is checked against the authenticated key's scopes before
+    the matching handler runs. Never exposes passwords, tokens, payment
+    card/bank data, or destructive account actions.
+  version: "3.0"
+servers:
+  - description: Production
+    url: https://api.benzaitenlms.com/support/v1
+  - description: Direct script path (equivalent to the above)
+    url: https://api.benzaitenlms.com/local/supportinbox/api.php
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      summary: Health check and capabilities (no auth required)
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  time: { type: string, format: date-time }
+                  capabilities: { $ref: "#/components/schemas/Capabilities" }
+  /manifest:
+    get:
+      summary: The app describing itself (no scope required, any valid key)
+      responses:
+        "200":
+          description: App manifest
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Manifest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /status:
+    get:
+      summary: Current operational state (no scope required, any valid key)
+      description: >
+        Always reports "operational" on this site — there is no
+        outage-detection source wired up yet to report degraded/outage.
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { type: string, enum: [operational, degraded, outage] }
+                  message: { type: string }
+                  updated_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /tickets:
+      get:
+      summary: List tickets
+      description: Requires the `support` scope.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, pending, resolved, closed] } }
+        - { name: assignee, in: query, schema: { type: string } }
+        - { name: updated_since, in: query, schema: { type: string, format: date-time } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Page of tickets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Ticket" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /tickets/{id}:
+    get:
+      summary: Get one ticket with its full message thread
+      description: Requires the `support` scope.
+      parameters: [ { $ref: "#/components/parameters/TicketId" } ]
+      responses:
+        "200":
+          description: Ticket plus embedded messages
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Ticket"
+                  - type: object
+                    properties:
+                      messages: { type: array, items: { $ref: "#/components/schemas/Message" } }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      summary: Change status, priority or assignee
+      description: Requires the `support` scope.
+      parameters: [ { $ref: "#/components/parameters/TicketId" } ]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [open, pending, resolved, closed] }
+                priority: { type: string, enum: [low, normal, high, urgent] }
+                assignee: { type: string, nullable: true }
+      responses:
+        "200": { description: Updated ticket, content: { application/json: { schema: { $ref: "#/components/schemas/Ticket" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /tickets/{id}/messages:
+    post:
+      summary: Send a reply to the user, or add an internal note
+      description: Requires the `support` scope.
+      parameters:
+        - { $ref: "#/components/parameters/TicketId" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body_text]
+              properties:
+                type: { type: string, enum: [reply, note], default: reply }
+                body_text: { type: string }
+                body_html: { type: string, nullable: true }
+      responses:
+        "201": { description: Created message, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { description: Message recorded but the outbound email failed }
+          /users:
+    get:
+      summary: Find a user by email or free-text query
+      description: Requires the `support` scope.
+      parameters:
+        - { name: email, in: query, schema: { type: string, format: email } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Page of users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/User" } }
+                  next_cursor: { type: string }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+  /users/{id}:
+    get:
+      summary: Basic user profile
+      description: Requires the `support` scope.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { description: User, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /users/{id}/tickets:
+    get:
+      summary: All tickets from one user
+      description: >
+        Requires the `support` scope. Matched by email, not Moodle user id —
+        the ticket table has no userid column (tickets come from an open
+        contact form). See README limitations.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: Tickets for this user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Ticket" } }
+                  next_cursor: { type: string }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /users/{id}/sections:
+    get:
+      summary: Benzaiten's own per-user data (course access and progress)
+      description: Requires the `support` scope.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: Sections
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sections: { type: array, items: { $ref: "#/components/schemas/Section" } }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /users/{id}/actions:
+    post:
+      summary: Light admin actions (optional endpoint)
+      description: >
+        Requires the `support` scope. Only `resend_verification` is wired
+        up. `send_password_reset` returns 501 — not implemented yet, see
+        README.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action: { type: string, enum: [resend_verification, send_password_reset] }
+      responses:
+        "200": { description: Action result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { description: Action not implemented yet (send_password_reset) }
+  /users/{id}/activity:
+    get:
+      summary: User activity timeline
+      description: >
+        Requires the `activity:read` scope. Sourced from Moodle's own
+        standard log store, mapped to a small curated list of safe event
+        types (sign_in, sign_in_failed, signup, action) — not a raw log
+        dump. Returns at most the configured retention window (default and
+        max 12 months; Site administration > Support > activity_retention_months).
+      parameters:
+        - { $ref: "#/components/parameters/UserId" }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: type, in: query, schema: { type: string, enum: [sign_in, sign_in_failed, signup, action] } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Page of activity events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ActivityEvent" } }
+                  next_cursor: { type: string }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /users/{id}/billing:
+    get:
+      summary: Billing summary — NOT YET IMPLEMENTED
+      description: >
+        Requires the `billing:read` scope. Currently always returns 501.
+        Blocked on retrieving local/quickbuy's data model (it's installed
+        through Site administration > Plugins, not committed to this
+        repo). See README.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "501": { description: Not implemented yet }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+  /users/{id}/billing/events:
+    get:
+      summary: Billing events — NOT YET IMPLEMENTED
+      description: Requires the `billing:read` scope. Currently always returns 501. Same blocker as /users/{id}/billing.
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "501": { description: Not implemented yet }
+        "403": { $ref: "#/components/responses/ForbiddenScope" }
+        components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        One key per environment (staging/production), issued from Site
+        administration > Support > Support API keys, with one or more
+        scopes selected at creation (support, billing:read, activity:read).
+        Every request must also send X-Nexus-Agent with the acting support
+        person's id.
+  parameters:
+    TicketId: { name: id, in: path, required: true, schema: { type: string } }
+    UserId: { name: id, in: path, required: true, schema: { type: string } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string } }
+  responses:
+    Unauthorized: { description: Missing, invalid, revoked or IP-blocked key }
+    ForbiddenScope: { description: Key is valid but not scoped for this endpoint }
+    RateLimited: { description: More than 60 requests/minute for this key }
+    BadRequest: { description: Invalid input }
+    NotFound: { description: No such ticket or user }
+  schemas:
+    Capabilities:
+      type: object
+      properties:
+        billing: { type: boolean, description: "Always false for now — see /users/{id}/billing." }
+        activity: { type: boolean }
+        sections: { type: boolean }
+        actions: { type: boolean, description: "True, but only resend_verification is wired up." }
+    Manifest:
+      type: object
+      properties:
+        app_name: { type: string, example: "Benzaiten LMS" }
+        category: { type: string, enum: [learning, hiring, data_tool, documents, other] }
+        user_label: { type: string, example: student }
+        spec_version: { type: string, example: "1" }
+        capabilities: { $ref: "#/components/schemas/Capabilities" }
+        sections:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              title: { type: string }
+              layout: { type: string, enum: [summary, table, timeline, metrics] }
+        ticket_categories: { type: array, items: { type: string } }
+        admin_url: { type: string, format: uri }
+        status_page_url: { type: string, format: uri, nullable: true }
+    Section:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+        layout: { type: string, enum: [summary, table, timeline, metrics] }
+        admin_url: { type: string, format: uri, nullable: true }
+        data:
+          type: object
+          description: "Shape depends on layout — see Manifest.sections[].layout and spec section 9."
+    Ticket:
+      type: object
+      properties:
+        id: { type: string }
+        subject: { type: string }
+        status: { type: string, enum: [open, pending, resolved, closed] }
+        priority: { type: string, enum: [low, normal, high, urgent] }
+        channel: { type: string, enum: [email, in_app, form, chat] }
+        user_id: { type: string, description: "The support email address, NOT a Moodle user id — see README limitations." }
+        user_email: { type: string, format: email }
+        assignee: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        last_message_preview: { type: string }
+    Message:
+      type: object
+      properties:
+        id: { type: string }
+        ticket_id: { type: string }
+        type: { type: string, enum: [user, reply, note] }
+        author: { type: string }
+        body_text: { type: string }
+        body_html: { type: string, nullable: true }
+        attachments:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              size: { type: integer }
+              url: { type: string }
+          description: "Not yet implemented on this site — always empty. See README limitations."
+        created_at: { type: string, format: date-time }
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+        plan: { type: string, description: "Always 'n/a' for now — no confirmed billing/plan source. See README." }
+        account_status: { type: string, enum: [active, suspended, trial, cancelled] }
+        created_at: { type: string, format: date-time }
+        last_active_at: { type: string, format: date-time, nullable: true }
+        admin_url: { type: string, format: uri }
+        email_verified: { type: boolean }
+    ActivityEvent:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [signup, sign_in, sign_in_failed, action, error, plan_change, payment, ticket, other] }
+        occurred_at: { type: string, format: date-time }
+        summary: { type: string }
+        area: { type: string, nullable: true }
+        outcome: { type: string, enum: [success, failed], nullable: true }
+        device: { type: string, nullable: true }
+        country: { type: string, nullable: true }

@@ -16,20 +16,41 @@ class api_key_manager {
     /** Prefix on every raw key, so a leaked key is recognisable at a glance. */
     const KEY_PREFIX = 'nexus_sk_';
 
+    /** Every scope a key can be issued with (Nexus v2.1). */
+    const VALID_SCOPES = ['support', 'billing:read', 'activity:read'];
+
     /**
      * Create a new key and return the ONE-TIME raw value.
      *
      * @param string $label e.g. "Application Nexus - production"
      * @param string $environment 'staging' or 'production'
      * @param int $createdby Moodle user id
+     * @param array $scopes one or more of self::VALID_SCOPES; defaults to ['support']
+     *                       for backwards compatibility with pre-v2.1 callers
      * @param string $ipallowlist comma-separated IPs, or '' to not enforce
      * @return array ['id' => int, 'rawkey' => string]
      */
-    public static function create(string $label, string $environment, int $createdby, string $ipallowlist = ''): array {
+    public static function create(
+        string $label,
+        string $environment,
+        int $createdby,
+        array $scopes = ['support'],
+        string $ipallowlist = ''
+    ): array {
         global $DB;
 
         if (!in_array($environment, ['staging', 'production'], true)) {
             throw new \invalid_parameter_exception('environment must be staging or production');
+        }
+
+        $scopes = array_values(array_unique(array_map('trim', $scopes)));
+        if (empty($scopes)) {
+            throw new \invalid_parameter_exception('a key needs at least one scope');
+        }
+        foreach ($scopes as $scope) {
+            if (!in_array($scope, self::VALID_SCOPES, true)) {
+                throw new \invalid_parameter_exception('unknown scope: ' . $scope);
+            }
         }
 
         // 32 random bytes -> 64 hex chars of entropy, plus a readable prefix.
@@ -40,7 +61,7 @@ class api_key_manager {
         $record->environment  = $environment;
         $record->keyhash      = hash('sha256', $raw);
         $record->keyprefix    = substr($raw, 0, 16);
-        $record->scope        = 'support';
+        $record->scope        = implode(',', $scopes);
         $record->ipallowlist  = $ipallowlist;
         $record->revoked      = 0;
         $record->createdby    = $createdby;
@@ -51,6 +72,29 @@ class api_key_manager {
         $id = $DB->insert_record('local_supportinbox_apikeys', $record);
 
         return ['id' => $id, 'rawkey' => $raw];
+    }
+
+    /**
+     * Split a key record's stored scope string back into a list.
+     *
+     * @param \stdClass $keyrecord as returned by verify()/list_all()
+     * @return string[]
+     */
+    public static function scopes(\stdClass $keyrecord): array {
+        if (empty($keyrecord->scope)) {
+            return [];
+        }
+        return array_map('trim', explode(',', $keyrecord->scope));
+    }
+
+    /**
+     * Whether a key record carries a given scope.
+     *
+     * @param \stdClass $keyrecord as returned by verify()/list_all()
+     * @param string $scope one of self::VALID_SCOPES
+     */
+    public static function has_scope(\stdClass $keyrecord, string $scope): bool {
+        return in_array($scope, self::scopes($keyrecord), true);
     }
 
     /**

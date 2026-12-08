@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<XMLDB PATH="local/supportinbox/db" VERSION="2026111910" COMMENT="local_supportinbox tables">
+<XMLDB PATH="local/supportinbox/db" VERSION="2026120800" COMMENT="local_supportinbox tables">
   <TABLES>
     <TABLE NAME="local_supportinbox_messages" COMMENT="Support tickets (one row per ticket; the thread of individual messages lives in local_supportinbox_thread)">
       <FIELDS>

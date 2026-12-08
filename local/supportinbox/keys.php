@@ -27,9 +27,16 @@ if (optional_param('createkey', 0, PARAM_BOOL) && confirm_sesskey()) {
     $label       = required_param('label', PARAM_TEXT);
     $environment = required_param('environment', PARAM_ALPHA);
     $ipallowlist = optional_param('ipallowlist', '', PARAM_TEXT);
+    $scopes      = optional_param_array('scopes', ['support'], PARAM_ALPHAEXT);
+    // PARAM_ALPHAEXT strips the colon out of 'billing:read'/'activity:read';
+    // map the cleaned values back to the real scope strings before validating.
+    $scopes = array_map(function ($s) {
+        return $s === 'billingread' ? 'billing:read' : ($s === 'activityread' ? 'activity:read' : $s);
+    }, $scopes);
+    $scopes = array_values(array_intersect($scopes, \local_supportinbox\api_key_manager::VALID_SCOPES));
 
-    if ($label !== '' && in_array($environment, ['staging', 'production'], true)) {
-        $result = \local_supportinbox\api_key_manager::create($label, $environment, $USER->id, $ipallowlist);
+    if ($label !== '' && in_array($environment, ['staging', 'production'], true) && !empty($scopes)) {
+        $result = \local_supportinbox\api_key_manager::create($label, $environment, $USER->id, $scopes, $ipallowlist);
         $justcreatedraw = $result['rawkey'];
     }
 }
@@ -87,6 +94,26 @@ echo html_writer::end_tag('select');
 echo html_writer::end_div();
 
 echo html_writer::start_div('form-group');
+echo html_writer::tag('label', get_string('apikeys_scopes', 'local_supportinbox'));
+$scopeoptions = [
+    'support' => get_string('apikeys_scope_support', 'local_supportinbox'),
+    'billing:read' => get_string('apikeys_scope_billing', 'local_supportinbox'),
+    'activity:read' => get_string('apikeys_scope_activity', 'local_supportinbox'),
+];
+foreach ($scopeoptions as $value => $labeltext) {
+    $checkboxid = 'id_scope_' . preg_replace('/[^a-z]/', '', $value);
+    echo html_writer::start_div('form-check');
+    echo html_writer::empty_tag('input', [
+        'type' => 'checkbox', 'name' => 'scopes[]', 'value' => $value, 'id' => $checkboxid,
+        'class' => 'form-check-input', 'checked' => ($value === 'support') ? 'checked' : null,
+    ]);
+    echo html_writer::tag('label', $labeltext, ['for' => $checkboxid, 'class' => 'form-check-label']);
+    echo html_writer::end_div();
+}
+echo html_writer::tag('small', get_string('apikeys_scopes_desc', 'local_supportinbox'), ['class' => 'form-text text-muted']);
+echo html_writer::end_div();
+
+echo html_writer::start_div('form-group');
 echo html_writer::tag('label', get_string('apikeys_ipallowlist', 'local_supportinbox'), ['for' => 'id_ipallowlist']);
 echo html_writer::empty_tag('input', [
     'type' => 'text', 'name' => 'ipallowlist', 'id' => 'id_ipallowlist', 'class' => 'form-control',
@@ -110,6 +137,7 @@ if (empty($keys)) {
     echo html_writer::tag('thead', html_writer::tag('tr',
         html_writer::tag('th', get_string('apikeys_label', 'local_supportinbox')) .
         html_writer::tag('th', get_string('apikeys_environment', 'local_supportinbox')) .
+        html_writer::tag('th', get_string('apikeys_scopes', 'local_supportinbox')) .
         html_writer::tag('th', 'Key prefix') .
         html_writer::tag('th', 'Created') .
         html_writer::tag('th', get_string('apikeys_lastused', 'local_supportinbox')) .
@@ -127,9 +155,11 @@ if (empty($keys)) {
             get_string('apikeys_revoke', 'local_supportinbox'),
             ['class' => 'btn btn-outline-danger btn-sm', 'onclick' => 'return confirm(' . json_encode(get_string('apikeys_revoke_confirm', 'local_supportinbox')) . ');']
         );
+        $scopelist = implode(', ', \local_supportinbox\api_key_manager::scopes($k));
         echo html_writer::tag('tr',
             html_writer::tag('td', s($k->label)) .
             html_writer::tag('td', s($k->environment)) .
+            html_writer::tag('td', s($scopelist)) .
             html_writer::tag('td', html_writer::tag('code', s($k->keyprefix) . '...')) .
             html_writer::tag('td', userdate($k->timecreated, '%d %b %Y %H:%M')) .
             html_writer::tag('td', $lastused) .
