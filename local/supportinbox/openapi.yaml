@@ -5,8 +5,9 @@ info:
     Implements the Application Nexus Integration Spec for App Teams, v3
     (Dec 8, 2026). A key is scoped to one or more of: support (tickets,
     messages, basic user info, replies, status changes), billing:read
-    (billing summary and billing events — NOT YET IMPLEMENTED, see the
-    billing endpoints below), activity:read (user activity timeline).
+    (one-off course payment summary and history — there are no
+    subscription plans on this site), activity:read (user activity
+    timeline).
     Every call is checked against the authenticated key's scopes before
     the matching handler runs. Never exposes passwords, tokens, payment
     card/bank data, or destructive account actions.
@@ -262,24 +263,44 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
   /users/{id}/billing:
     get:
-      summary: Billing summary — NOT YET IMPLEMENTED
+      summary: Billing summary
       description: >
-        Requires the `billing:read` scope. Currently always returns 501.
-        Blocked on retrieving local/quickbuy's data model (it's installed
-        through Site administration > Plugins, not committed to this
-        repo). See README.
+        Requires the `billing:read` scope. This site has no subscription
+        plans — every payment is a one-off course purchase, sourced from
+        Moodle's own core payments table (covers both the normal course
+        enrol page and the Quick Buy "buy now" email flow). Totals are
+        grouped by currency rather than summed across currencies.
       parameters: [ { $ref: "#/components/parameters/UserId" } ]
       responses:
-        "501": { description: Not implemented yet }
+        "200":
+          description: Billing summary
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingSummary" }
         "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /users/{id}/billing/events:
     get:
-      summary: Billing events — NOT YET IMPLEMENTED
-      description: Requires the `billing:read` scope. Currently always returns 501. Same blocker as /users/{id}/billing.
-      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      summary: Billing events (individual payments)
+      description: >
+        Requires the `billing:read` scope. One entry per course payment,
+        most recent first.
+      parameters:
+        - { $ref: "#/components/parameters/UserId" }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 100 } }
+        - { name: cursor, in: query, schema: { type: string } }
       responses:
-        "501": { description: Not implemented yet }
+        "200":
+          description: Page of billing events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/BillingEvent" } }
+                  next_cursor: { type: string }
         "403": { $ref: "#/components/responses/ForbiddenScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
         components:
   securitySchemes:
     bearerAuth:
@@ -305,7 +326,7 @@ paths:
     Capabilities:
       type: object
       properties:
-        billing: { type: boolean, description: "Always false for now — see /users/{id}/billing." }
+        billing: { type: boolean, description: "True — see /users/{id}/billing for one-off course payments." }
         activity: { type: boolean }
         sections: { type: boolean }
         actions: { type: boolean, description: "True, but only resend_verification is wired up." }
@@ -377,7 +398,7 @@ paths:
         id: { type: string }
         name: { type: string }
         email: { type: string, format: email }
-        plan: { type: string, description: "Always 'n/a' for now — no confirmed billing/plan source. See README." }
+        plan: { type: string, description: "Always 'n/a' — this site has no subscription plans, only one-off course purchases. See /users/{id}/billing." }
         account_status: { type: string, enum: [active, suspended, trial, cancelled] }
         created_at: { type: string, format: date-time }
         last_active_at: { type: string, format: date-time, nullable: true }
@@ -394,3 +415,38 @@ paths:
         outcome: { type: string, enum: [success, failed], nullable: true }
         device: { type: string, nullable: true }
         country: { type: string, nullable: true }
+    BillingSummary:
+      type: object
+      description: >
+        No subscription plans exist on this site — totals cover one-off
+        course purchases only, grouped by currency.
+      properties:
+        totals:
+          type: array
+          items:
+            type: object
+            properties:
+              currency: { type: string, example: USD }
+              total_spent: { type: number, format: float }
+              purchase_count: { type: integer }
+        purchase_count: { type: integer, description: "Total payments across all currencies." }
+        courses_purchased:
+          type: array
+          items:
+            type: object
+            properties:
+              course: { type: string, nullable: true, description: "Null if the enrolment/course record no longer resolves." }
+              amount: { type: number, format: float }
+              currency: { type: string }
+              purchased_at: { type: string, format: date-time }
+        last_payment_at: { type: string, format: date-time, nullable: true }
+    BillingEvent:
+      type: object
+      properties:
+        id: { type: string, description: "The core payment record's id." }
+        course: { type: string, nullable: true }
+        amount: { type: number, format: float }
+        currency: { type: string }
+        gateway: { type: string, example: stripe }
+        source: { type: string, description: "The Moodle component that took the payment, e.g. local_quickbuy or enrol_fee." }
+        occurred_at: { type: string, format: date-time }

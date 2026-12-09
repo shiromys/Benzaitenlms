@@ -45,18 +45,19 @@ https://api.benzaitenlms.com/support/v1
 
 ## Known limitations / not yet implemented
 
-- **Billing (`GET /users/{id}/billing`, `GET /users/{id}/billing/events`)
-  always return 501.** The plugin that actually handles purchases,
-  `local/quickbuy`, is installed through Site administration → Plugins,
-  not committed to this git repo, so its table/data model isn't available
-  to map from yet. `GET /health capabilities.billing` is `false` to match —
-  the Nexus should not show a billing tab for this app until that changes.
-  Once `local/quickbuy`'s schema is retrieved (e.g. via Railway's Console:
-  `find /var/www/html/local/quickbuy -type f`, then `cat` its
-  `db/install.xml` and `index.php`/`lib.php`), both handlers in
-  `classes/support_api.php` need to be written against the real tables.
-- **`User.plan` is always `"n/a"`** for the same reason — there's no
-  confirmed plan/billing source wired up yet.
+- **This site has no subscription plans.** Every payment is a one-off
+  course purchase, so `GET /users/{id}/billing` and
+  `GET /users/{id}/billing/events` return per-course payment data (totals
+  grouped by currency, and a paginated list of individual payments), not
+  a subscription/plan summary. `User.plan` stays `"n/a"` for this reason —
+  there's no plan concept to report. Both billing endpoints are sourced
+  from Moodle's own core `{payments}` table (itemid → `{enrol}` →
+  `{course}`), the same join `local_paymentlog`'s admin report already
+  uses, filtered to one user. This deliberately covers a payment
+  regardless of which flow took it — the normal course enrol page or
+  `local_quickbuy`'s "buy now" email checkout — since neither
+  `local_quickbuy` nor `local_paymentlog` stores any billing data of its
+  own; both delegate entirely to Moodle's core payment subsystem.
 - **`POST /users/{id}/actions` with `action: send_password_reset` returns
   501.** Moodle's core password-reset flow needs a verified, tested call
   (secret hash + email template) rather than a guessed function name in a

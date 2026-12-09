@@ -669,22 +669,116 @@ class support_api {
     }
 
     // ------------------------------------------------------------------
-    // Billing (Nexus v3 section 3/4/7) - NOT YET IMPLEMENTED.
+    // Billing (Nexus v3 section 3/4/7).
     //
-    // local/quickbuy is the plugin that actually handles purchases, and it
-    // is installed through Site administration > Plugins, not committed to
-    // this git repo, so its table/data model isn't available here to map
-    // from. Both handlers return 501 until that's retrieved from the live
-    // server and the mapping is written. capabilities()/manifest() report
-    // billing: false to match, so the Nexus knows not to show the tab yet.
+    // This site has no subscription plans - every payment is a one-off
+    // course purchase. Both local_quickbuy (the "buy now" email checkout)
+    // and the ordinary course enrol page ultimately go through the same
+    // place: Moodle's own core {payments} table, with itemid pointing at
+    // the course's Fee enrolment instance ({enrol}), which points at
+    // {course}. This is the exact join local_paymentlog's admin report
+    // already uses in production, just filtered down to one user instead
+    // of listing every payment on the site. Deliberately NOT filtered by
+    // p.component, so a purchase is counted here regardless of which flow
+    // took it (quickbuy's own service_provider or enrol_fee's native one).
     // ------------------------------------------------------------------
 
     protected static function get_user_billing(int $userid): array {
-        return [501, ['error' => ['code' => 'not_implemented', 'message' => "Billing data isn't wired up yet (pending local/quickbuy's schema). See GET /health capabilities.billing."]]];
+        global $DB;
+
+        if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $sql = "SELECT p.id, p.amount, p.currency, p.timecreated, c.fullname AS coursename
+                  FROM {payments} p
+             LEFT JOIN {enrol} e ON e.id = p.itemid
+             LEFT JOIN {course} c ON c.id = e.courseid
+                 WHERE p.userid = :userid
+              ORDER BY p.timecreated DESC";
+        $rows = $DB->get_records_sql($sql, ['userid' => $userid]);
+
+        // Group totals by currency rather than summing across currencies,
+        // in case this user has ever paid in more than one (site default
+        // plus a one-off change, a refund reissued differently, etc.).
+        $totals = [];
+        $purchases = [];
+        $lastpaymentat = null;
+        foreach ($rows as $row) {
+            $cur = $row->currency ?: 'USD';
+            if (!isset($totals[$cur])) {
+                $totals[$cur] = ['currency' => $cur, 'total_spent' => 0.0, 'purchase_count' => 0];
+            }
+            $totals[$cur]['total_spent'] += (float)$row->amount;
+            $totals[$cur]['purchase_count']++;
+
+            $purchases[] = [
+                'course' => $row->coursename !== null ? $row->coursename : null,
+                'amount' => (float)$row->amount,
+                'currency' => $cur,
+                'purchased_at' => self::iso8601($row->timecreated),
+            ];
+
+            if ($lastpaymentat === null || $row->timecreated > $lastpaymentat) {
+                $lastpaymentat = $row->timecreated;
+            }
+        }
+
+        return [200, [
+            'totals' => array_values($totals),
+            'purchase_count' => count($rows),
+            'courses_purchased' => $purchases,
+            'last_payment_at' => $lastpaymentat !== null ? self::iso8601($lastpaymentat) : null,
+        ]];
     }
 
     protected static function get_user_billing_events(int $userid): array {
-        return [501, ['error' => ['code' => 'not_implemented', 'message' => "Billing events aren't wired up yet (pending local/quickbuy's schema). See GET /health capabilities.billing."]]];
+        global $DB;
+
+        if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+            return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
+        }
+
+        $limit = min(self::MAX_PAGE_SIZE, max(1, (int)(self::query('limit') ?: self::DEFAULT_PAGE_SIZE)));
+        $cursor = self::query('cursor');
+
+        $sql = "SELECT p.id, p.amount, p.currency, p.gateway, p.component, p.timecreated,
+                       c.fullname AS coursename
+                  FROM {payments} p
+             LEFT JOIN {enrol} e ON e.id = p.itemid
+             LEFT JOIN {course} c ON c.id = e.courseid
+                 WHERE p.userid = :userid";
+        $params = ['userid' => $userid];
+
+        if ($cursor !== null && $cursor !== '') {
+            $sql .= " AND p.id < :cursor";
+            $params['cursor'] = (int)$cursor;
+        }
+        $sql .= " ORDER BY p.id DESC";
+
+        $rows = $DB->get_records_sql($sql, $params, 0, $limit + 1);
+        $rows = array_values($rows);
+        $hasmore = count($rows) > $limit;
+        $rows = array_slice($rows, 0, $limit);
+
+        $items = [];
+        foreach ($rows as $row) {
+            $items[] = [
+                'id' => (string)$row->id,
+                'course' => $row->coursename !== null ? $row->coursename : null,
+                'amount' => (float)$row->amount,
+                'currency' => $row->currency,
+                'gateway' => $row->gateway,
+                'source' => $row->component,
+                'occurred_at' => self::iso8601($row->timecreated),
+            ];
+        }
+
+        $result = ['items' => $items];
+        if ($hasmore) {
+            $result['next_cursor'] = (string)end($rows)->id;
+        }
+        return [200, $result];
     }
 
     // ------------------------------------------------------------------
@@ -764,7 +858,7 @@ class support_api {
 
     protected static function capabilities(): array {
         return [
-            'billing' => false,  // see get_user_billing() - pending local/quickbuy's schema
+            'billing' => true,  // per-course payments via core {payments} - see get_user_billing()
             'activity' => true,
             'sections' => true,
             'actions' => true,   // partial: resend_verification only, see post_user_action()
@@ -848,7 +942,10 @@ class support_api {
             'id' => (string)$user->id,
             'name' => fullname($user),
             'email' => $user->email,
-            // No confirmed plan/billing source yet - see get_user_billing().
+            // This site has no subscription tiers - every purchase is a
+            // one-off course payment, not a "plan". Left as 'n/a' per an
+            // explicit decision (see GET /users/{id}/billing for the real
+            // per-course payment data instead).
             'plan' => 'n/a',
             'account_status' => !empty($user->suspended) ? 'suspended' : 'active',
             'created_at' => self::iso8601($user->timecreated),
