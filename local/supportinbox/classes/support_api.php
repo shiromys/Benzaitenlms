@@ -669,7 +669,7 @@ class support_api {
     }
 
     // ------------------------------------------------------------------
-    // Billing (Nexus v3 section 3/4/7).
+    // Billing (Nexus v4 sections 3/4/7).
     //
     // This site has no subscription plans - every payment is a one-off
     // course purchase. Both local_quickbuy (the "buy now" email checkout)
@@ -681,16 +681,36 @@ class support_api {
     // of listing every payment on the site. Deliberately NOT filtered by
     // p.component, so a purchase is counted here regardless of which flow
     // took it (quickbuy's own service_provider or enrol_fee's native one).
+    //
+    // v4's billing shapes are built around subscription apps (plan,
+    // renewal date, amount due...). Rather than inventing fake
+    // subscription data, every required field below is mapped onto its
+    // own "doesn't apply" value where the spec offers one (plan_status:
+    // none, billing_period: one_time/none, amount_due: always 0.00 since
+    // nothing is ever owed after a one-off purchase). Nothing here is a
+    // guess dressed up as real billing data - see README for the full
+    // explanation. The original per-course breakdown (totals,
+    // courses_purchased, purchase_count, last_payment_at) is kept as
+    // additional fields alongside the required ones; the spec allows
+    // extra fields, just not renaming or dropping the required ones.
+    //
+    // Moodle's core {payments} table only ever gets a row once a payment
+    // has actually succeeded - there is no failed-attempt or refund
+    // tracking anywhere in this stack today. So every billing event here
+    // is honestly reported as payment_succeeded/paid; the other v4 event
+    // types (payment_failed, refunded, plan_changed,
+    // subscription_cancelled) simply never occur yet. Worth telling the
+    // Nexus team this directly rather than fabricating failure data.
     // ------------------------------------------------------------------
 
     protected static function get_user_billing(int $userid): array {
-        global $DB;
+        global $DB, $CFG;
 
         if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
             return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
         }
 
-        $sql = "SELECT p.id, p.amount, p.currency, p.timecreated, c.fullname AS coursename
+        $sql = "SELECT p.id, p.amount, p.currency, p.gateway, p.timecreated, c.fullname AS coursename
                   FROM {payments} p
              LEFT JOIN {enrol} e ON e.id = p.itemid
              LEFT JOIN {course} c ON c.id = e.courseid
@@ -724,7 +744,30 @@ class support_api {
             }
         }
 
+        $haspurchases = count($rows) > 0;
+        $mostrecent = $haspurchases ? reset($rows) : null;
+
+        // Only gateway ever seen on this site is Stripe, which is always
+        // a card payment; mapped generically in case another gateway is
+        // ever added.
+        $methodtype = 'none';
+        if ($mostrecent) {
+            $methodtype = ($mostrecent->gateway === 'stripe') ? 'card' : 'other';
+        }
+
         return [200, [
+            // --- Required by Nexus v4 section 4 ---
+            'user_id' => (string)$userid,
+            'plan' => 'n/a',
+            'plan_status' => 'none',
+            'billing_period' => $haspurchases ? 'one_time' : 'none',
+            'next_renewal_at' => null,
+            'current_period_end' => null,
+            'amount_due' => '0.00',
+            'currency' => $mostrecent ? $mostrecent->currency : 'USD',
+            'payment_method_type' => $methodtype,
+            'billing_admin_url' => $CFG->wwwroot . '/local/paymentlog/index.php',
+            // --- Extra fields (not part of the standard shape) ---
             'totals' => array_values($totals),
             'purchase_count' => count($rows),
             'courses_purchased' => $purchases,
@@ -763,14 +806,22 @@ class support_api {
 
         $items = [];
         foreach ($rows as $row) {
+            $coursename = $row->coursename !== null ? $row->coursename : null;
             $items[] = [
                 'id' => (string)$row->id,
-                'course' => $row->coursename !== null ? $row->coursename : null,
-                'amount' => (float)$row->amount,
+                // --- Required by Nexus v4 section 4 ---
+                'type' => 'payment_succeeded',
+                'occurred_at' => self::iso8601($row->timecreated),
+                'amount' => (string)number_format((float)$row->amount, 2, '.', ''),
                 'currency' => $row->currency,
+                'status' => 'paid',
+                'invoice_number' => null,
+                'description' => $coursename !== null ? ($coursename . ' course purchase') : 'Course purchase',
+                'failure_reason' => null,
+                // --- Extra fields (not part of the standard shape) ---
+                'course' => $coursename,
                 'gateway' => $row->gateway,
                 'source' => $row->component,
-                'occurred_at' => self::iso8601($row->timecreated),
             ];
         }
 
@@ -869,9 +920,8 @@ class support_api {
         global $CFG;
         return [200, [
             'app_name' => 'Benzaiten LMS',
-            'category' => 'learning',
             'user_label' => 'student',
-            'spec_version' => '1',
+            'spec_version' => '4',
             'capabilities' => self::capabilities(),
             'sections' => [
                 ['id' => 'enrollments', 'title' => 'Course access and enrollments', 'layout' => 'table'],

@@ -2,16 +2,17 @@ openapi: 3.0.3
 info:
   title: Benzaiten LMS — Support API
   description: >
-    Implements the Application Nexus Integration Spec for App Teams, v3
+    Implements the Application Nexus Integration Spec for App Teams, v4
     (Dec 8, 2026). A key is scoped to one or more of: support (tickets,
     messages, basic user info, replies, status changes), billing:read
-    (one-off course payment summary and history — there are no
-    subscription plans on this site), activity:read (user activity
-    timeline).
+    (billing summary and billing events — this site has no subscription
+    plans, only one-off course payments; see BillingSummary/BillingEvent
+    below for how that's mapped onto the spec's standard shape),
+    activity:read (user activity timeline).
     Every call is checked against the authenticated key's scopes before
     the matching handler runs. Never exposes passwords, tokens, payment
     card/bank data, or destructive account actions.
-  version: "3.0"
+  version: "4.0"
 servers:
   - description: Production
     url: https://api.benzaitenlms.com/support/v1
@@ -334,9 +335,8 @@ paths:
       type: object
       properties:
         app_name: { type: string, example: "Benzaiten LMS" }
-        category: { type: string, enum: [learning, hiring, data_tool, documents, other] }
         user_label: { type: string, example: student }
-        spec_version: { type: string, example: "1" }
+        spec_version: { type: string, example: "4" }
         capabilities: { $ref: "#/components/schemas/Capabilities" }
         sections:
           type: array
@@ -418,20 +418,38 @@ paths:
     BillingSummary:
       type: object
       description: >
-        No subscription plans exist on this site — totals cover one-off
-        course purchases only, grouped by currency.
+        This site has no subscription plans — every payment is a one-off
+        course purchase. The spec's required subscription-shaped fields
+        below are honestly mapped onto "doesn't apply" values using the
+        spec's own vocabulary for that (plan_status: none, billing_period:
+        one_time/none, amount_due: always 0.00 since nothing is ever owed
+        after a one-off purchase). The real per-course payment data is in
+        the extra fields: totals, purchase_count, courses_purchased,
+        last_payment_at.
       properties:
+        user_id: { type: string }
+        plan: { type: string, example: "n/a" }
+        plan_status: { type: string, enum: [active, trialing, past_due, cancelled, none], example: none }
+        billing_period: { type: string, enum: [monthly, yearly, one_time, none] }
+        next_renewal_at: { type: string, format: date-time, nullable: true, description: "Always null — nothing recurring." }
+        current_period_end: { type: string, format: date-time, nullable: true, description: "Always null — nothing recurring." }
+        amount_due: { type: string, example: "0.00", description: "Always \"0.00\" — one-off purchases leave nothing outstanding." }
+        currency: { type: string, description: "Currency of the most recent purchase, or USD if none." }
+        payment_method_type: { type: string, enum: [card, bank_transfer, wallet, other, none], description: "Derived from the most recent payment's gateway (Stripe → card)." }
+        billing_admin_url: { type: string, format: uri, description: "Links to the site-wide Payment Log admin page — not yet filterable by user." }
         totals:
           type: array
+          description: "Extra field, not part of the standard shape. Grouped by currency."
           items:
             type: object
             properties:
               currency: { type: string, example: USD }
               total_spent: { type: number, format: float }
               purchase_count: { type: integer }
-        purchase_count: { type: integer, description: "Total payments across all currencies." }
+        purchase_count: { type: integer, description: "Extra field. Total payments across all currencies." }
         courses_purchased:
           type: array
+          description: "Extra field, not part of the standard shape."
           items:
             type: object
             properties:
@@ -439,14 +457,24 @@ paths:
               amount: { type: number, format: float }
               currency: { type: string }
               purchased_at: { type: string, format: date-time }
-        last_payment_at: { type: string, format: date-time, nullable: true }
+        last_payment_at: { type: string, format: date-time, nullable: true, description: "Extra field, not part of the standard shape." }
     BillingEvent:
       type: object
+      description: >
+        Every event here is currently payment_succeeded/paid — Moodle's
+        core payments table only ever records a payment once it has
+        succeeded; there is no failed-attempt or refund tracking anywhere
+        in this stack today, so the other v4 event types never occur yet.
       properties:
         id: { type: string, description: "The core payment record's id." }
-        course: { type: string, nullable: true }
-        amount: { type: number, format: float }
-        currency: { type: string }
-        gateway: { type: string, example: stripe }
-        source: { type: string, description: "The Moodle component that took the payment, e.g. local_quickbuy or enrol_fee." }
+        type: { type: string, enum: [invoice_created, payment_succeeded, payment_failed, refunded, plan_changed, subscription_cancelled], example: payment_succeeded }
         occurred_at: { type: string, format: date-time }
+        amount: { type: string, example: "29.00", description: "Decimal string, per spec." }
+        currency: { type: string }
+        status: { type: string, enum: [paid, open, failed, refunded], example: paid }
+        invoice_number: { type: string, nullable: true, description: "Always null — no invoicing system." }
+        description: { type: string, example: "Advanced Python course purchase" }
+        failure_reason: { type: string, nullable: true, enum: [card_declined, insufficient_funds, expired_card, authentication_failed, other], description: "Always null — no failure tracking yet." }
+        course: { type: string, nullable: true, description: "Extra field, not part of the standard shape." }
+        gateway: { type: string, example: stripe, description: "Extra field, not part of the standard shape." }
+        source: { type: string, description: "Extra field. The Moodle component that took the payment, e.g. local_quickbuy or enrol_fee." }

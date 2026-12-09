@@ -46,18 +46,38 @@ https://api.benzaitenlms.com/support/v1
 ## Known limitations / not yet implemented
 
 - **This site has no subscription plans.** Every payment is a one-off
-  course purchase, so `GET /users/{id}/billing` and
-  `GET /users/{id}/billing/events` return per-course payment data (totals
-  grouped by currency, and a paginated list of individual payments), not
-  a subscription/plan summary. `User.plan` stays `"n/a"` for this reason —
-  there's no plan concept to report. Both billing endpoints are sourced
-  from Moodle's own core `{payments}` table (itemid → `{enrol}` →
-  `{course}`), the same join `local_paymentlog`'s admin report already
-  uses, filtered to one user. This deliberately covers a payment
-  regardless of which flow took it — the normal course enrol page or
-  `local_quickbuy`'s "buy now" email checkout — since neither
-  `local_quickbuy` nor `local_paymentlog` stores any billing data of its
-  own; both delegate entirely to Moodle's core payment subsystem.
+  course purchase, sourced from Moodle's own core `{payments}` table
+  (itemid → `{enrol}` → `{course}`), the same join `local_paymentlog`'s
+  admin report already uses, filtered to one user. This deliberately
+  covers a payment regardless of which flow took it — the normal course
+  enrol page or `local_quickbuy`'s "buy now" email checkout — since
+  neither `local_quickbuy` nor `local_paymentlog` stores any billing data
+  of its own; both delegate entirely to Moodle's core payment subsystem.
+  `User.plan` stays `"n/a"` for the same reason — there's no plan concept
+  to report.
+- **Nexus v4's billing shapes are built for subscription apps, and are
+  honestly mapped onto "doesn't apply" rather than faked:**
+  - `GET /users/{id}/billing` — `plan_status` is always `"none"`,
+    `billing_period` is `"one_time"` if the user has ever paid for a
+    course or `"none"` if they haven't, `next_renewal_at` and
+    `current_period_end` are always `null`, and `amount_due` is always
+    `"0.00"` (nothing is ever owed after a one-off purchase).
+    `payment_method_type` is derived from the most recent payment's
+    gateway (Stripe → `card`). `billing_admin_url` currently points at
+    the site-wide Payment Log admin page — it isn't filterable by user
+    yet, so support lands on the full list rather than a per-user view.
+    The real per-course data (amounts, currencies, which courses, when)
+    is still there as extra fields: `totals`, `purchase_count`,
+    `courses_purchased`, `last_payment_at`.
+  - `GET /users/{id}/billing/events` — every event is currently
+    `type: payment_succeeded` / `status: paid`. Moodle's core payments
+    table only ever gets a row once a payment has actually succeeded —
+    there is no failed-attempt or refund tracking anywhere in this
+    stack today, so the spec's other event types (`payment_failed`,
+    `refunded`, `plan_changed`, `subscription_cancelled`) never occur
+    yet. `invoice_number` is always `null` (no invoicing system).
+    `course`, `gateway`, and `source` are kept as extra fields alongside
+    the standard ones.
 - **`POST /users/{id}/actions` with `action: send_password_reset` returns
   501.** Moodle's core password-reset flow needs a verified, tested call
   (secret hash + email template) rather than a guessed function name in a
