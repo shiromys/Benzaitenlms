@@ -60,6 +60,7 @@ class support_api {
         if (in_array($method, ['POST', 'PATCH'], true) && $idempotencykey) {
             $cached = self::check_idempotency($idempotencykey, $method, $path);
             if ($cached !== null) {
+                self::log_call($method, $path, (int)$cached->statuscode);
                 self::respond((int)$cached->statuscode, json_decode($cached->responsebody, true), false);
                 return;
             }
@@ -71,7 +72,30 @@ class support_api {
             self::store_idempotency($idempotencykey, $method, $path, $status, $body);
         }
 
+        self::log_call($method, $path, $status);
         self::respond($status, $body);
+    }
+
+    /**
+     * Nexus spec section 7: "each app logs every call made with the Nexus
+     * key, including the X-Nexus-Agent value, so actions can be traced to
+     * a person." Only reached once authenticate() has succeeded, so
+     * self::$apikey/self::$agent are always set here - an invalid key never
+     * gets this far (authenticate() responds and exits first), so a bad
+     * key attempt isn't logged here; the only place that's currently
+     * visible at all is PHP's own error/access logs.
+     */
+    protected static function log_call(string $method, string $path, int $statuscode): void {
+        global $DB;
+        $DB->insert_record('local_supportinbox_auditlog', (object)[
+            'apikeyid' => self::$apikey->id,
+            'agent' => self::$agent,
+            'method' => $method,
+            'path' => '/' . $path,
+            'statuscode' => $statuscode,
+            'ip' => $_SERVER['REMOTE_ADDR'] ?? null,
+            'timecreated' => time(),
+        ]);
     }
 
     // ------------------------------------------------------------------

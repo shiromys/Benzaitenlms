@@ -42,6 +42,10 @@ https://api.benzaitenlms.com/support/v1
 - `user.deleted` webhook, fired from a core event observer.
 - Scopes: a key only receives what it's scoped for; everything else gets a
   403 `forbidden_scope`.
+- Audit log (Nexus spec section 7): every authenticated call is recorded
+  (which key, the `X-Nexus-Agent` value, method, path, status code,
+  caller IP, timestamp), viewable directly on the Support API keys admin
+  page (`keys.php`) rather than a separate screen.
 
 ## Known limitations / not yet implemented
 

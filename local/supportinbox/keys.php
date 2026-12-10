@@ -118,6 +118,7 @@ echo html_writer::tag('label', get_string('apikeys_ipallowlist', 'local_supporti
 echo html_writer::empty_tag('input', [
     'type' => 'text', 'name' => 'ipallowlist', 'id' => 'id_ipallowlist', 'class' => 'form-control',
     'placeholder' => '203.0.113.10, 203.0.113.11',
+    'autocomplete' => 'off',
 ]);
 echo html_writer::end_div();
 
@@ -169,6 +170,74 @@ if (empty($keys)) {
     }
     echo html_writer::end_tag('tbody');
     echo html_writer::end_tag('table');
+}
+
+// ---- Audit log (Nexus spec section 7: "each app logs every call made
+// with the Nexus key, including the X-Nexus-Agent value, so actions can
+// be traced to a person.") ------------------------------------------------------
+echo html_writer::tag('h4', get_string('apikeys_auditlog_heading', 'local_supportinbox'), ['class' => 'mt-4']);
+echo html_writer::tag('p', get_string('apikeys_auditlog_desc', 'local_supportinbox'), ['class' => 'text-muted']);
+
+$logpage = optional_param('logpage', 0, PARAM_INT);
+$logperpage = 50;
+
+global $DB;
+$logsql = "SELECT a.id, a.agent, a.method, a.path, a.statuscode, a.ip, a.timecreated, k.label AS keylabel
+             FROM {local_supportinbox_auditlog} a
+        LEFT JOIN {local_supportinbox_apikeys} k ON k.id = a.apikeyid
+         ORDER BY a.id DESC";
+$logrows = $DB->get_records_sql($logsql, [], $logpage * $logperpage, $logperpage + 1);
+$logrows = array_values($logrows);
+$loghasmore = count($logrows) > $logperpage;
+$logrows = array_slice($logrows, 0, $logperpage);
+
+if (empty($logrows)) {
+    echo html_writer::tag('p', get_string('apikeys_auditlog_none', 'local_supportinbox'));
+} else {
+    echo html_writer::start_tag('table', ['class' => 'generaltable']);
+    echo html_writer::tag('thead', html_writer::tag('tr',
+        html_writer::tag('th', 'Time') .
+        html_writer::tag('th', 'Key') .
+        html_writer::tag('th', 'Agent') .
+        html_writer::tag('th', 'Method') .
+        html_writer::tag('th', 'Path') .
+        html_writer::tag('th', 'Status') .
+        html_writer::tag('th', 'IP')
+    ));
+    echo html_writer::start_tag('tbody');
+    foreach ($logrows as $row) {
+        $statusclass = $row->statuscode < 400 ? 'badge-success' : ($row->statuscode < 500 ? 'badge-warning' : 'badge-danger');
+        echo html_writer::tag('tr',
+            html_writer::tag('td', userdate($row->timecreated, '%d %b %Y %H:%M:%S')) .
+            html_writer::tag('td', s($row->keylabel ?? '(deleted key)')) .
+            html_writer::tag('td', s($row->agent)) .
+            html_writer::tag('td', html_writer::tag('code', s($row->method))) .
+            html_writer::tag('td', html_writer::tag('code', s($row->path))) .
+            html_writer::tag('td', html_writer::tag('span', $row->statuscode, ['class' => 'badge ' . $statusclass])) .
+            html_writer::tag('td', s($row->ip ?? ''))
+        );
+    }
+    echo html_writer::end_tag('tbody');
+    echo html_writer::end_tag('table');
+
+    echo html_writer::start_div('d-flex justify-content-between mt-2');
+    if ($logpage > 0) {
+        echo html_writer::link(
+            new moodle_url('/local/supportinbox/keys.php', ['logpage' => $logpage - 1]),
+            get_string('apikeys_auditlog_newer', 'local_supportinbox'),
+            ['class' => 'btn btn-outline-secondary btn-sm']
+        );
+    } else {
+        echo html_writer::tag('span', '');
+    }
+    if ($loghasmore) {
+        echo html_writer::link(
+            new moodle_url('/local/supportinbox/keys.php', ['logpage' => $logpage + 1]),
+            get_string('apikeys_auditlog_older', 'local_supportinbox'),
+            ['class' => 'btn btn-outline-secondary btn-sm']
+        );
+    }
+    echo html_writer::end_div();
 }
 
 // ---- Webhook settings ---------------------------------------------------------
