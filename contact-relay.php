@@ -17,7 +17,7 @@
 // ---- CORS: allow the marketing site to call this API -----------------
 // Both the bare domain and the www subdomain serve the live site, so both
 // must be allowed — a visitor can land on either one.
-$allowedOrigins = ['https://benzaitenlms.com', 'https://www.benzaitenlms.com'];
+$allowedOrigins = ['https://benzaitenlms.com', 'https://www.benzaitenlms.com', 'https://frontend-staging-98867395.up.railway.app'];
 $requestOrigin  = $_SERVER['HTTP_ORIGIN'] ?? '';
 header('Access-Control-Allow-Origin: ' . (in_array($requestOrigin, $allowedOrigins, true) ? $requestOrigin : 'https://benzaitenlms.com'));
 header('Access-Control-Allow-Methods: POST, OPTIONS');
