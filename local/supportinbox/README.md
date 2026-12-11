@@ -87,12 +87,19 @@ https://api.benzaitenlms.com/support/v1
   (secret hash + email template) rather than a guessed function name in a
   file that runs unauthenticated against production — flagged rather than
   risking a bad send. `resend_verification` is implemented and works.
-- **`Ticket.user_id` is the support email address, not a Moodle user id.**
-  `local_supportinbox_messages` (the ticket table) has no userid column —
-  tickets come from an open contact form that doesn't require login, so
-  there's no reliable account to link to. `GET /users/{id}/tickets` works
-  around this by matching on the user's email. Worth raising with the
-  Nexus team if this causes problems on their end.
+- **`Ticket.user_id` is resolved to the matching Moodle user id when one
+  exists.** `local_supportinbox_messages` (the ticket table) has no userid
+  column — tickets come from an open contact form that doesn't require
+  login, so there's no stored account link. `ticket_to_nexus()` looks the
+  raiser's email up against `{user}` on every response and uses that id
+  when found, so `Ticket.user_id` lines up with the same id space
+  `GET /users/{id}` expects (this is what the Nexus's "open the user from
+  a ticket" step depends on — previously it always 404'd, since casting an
+  email through the route handling produced id `0`). If no Moodle account
+  matches the email (a raiser who never signed up), the email itself is
+  kept as the identifier and `GET /users/{id}` correctly 404s for it, same
+  as before. `GET /users/{id}/tickets` is unaffected — it already matched
+  on email directly.
 - **`Message.attachments`** is always an empty list. Uploading/serving
   ticket attachments through Moodle's file API with signed, 15-minute
   expiry URLs is not implemented.

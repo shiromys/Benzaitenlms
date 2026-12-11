@@ -17,11 +17,15 @@ defined('MOODLE_INTERNAL') || die();
  * top of each route group in dispatch() and returns a 403 before the
  * handler runs if the authenticated key isn't scoped for it.
  *
- * Known limitation: local_supportinbox_messages (the ticket table) has no
- * Moodle userid column - tickets come from an open contact form and are
- * keyed by email, not by account. So Ticket.user_id below is the email
- * address, not a /users/{id}-style Moodle id. Worth raising with the Nexus
- * team; not something introduced by this file, just surfaced by it.
+ * Ticket.user_id note: local_supportinbox_messages (the ticket table) has
+ * no Moodle userid column - tickets come from an open contact form and are
+ * keyed by email, not by account. ticket_to_nexus() resolves that email to
+ * the matching {user}.id (via resolve_user_id()) so Ticket.user_id lines up
+ * with the same id space GET /users/{id} expects - that's the id the Nexus
+ * carries over when it follows a ticket to the raiser's profile. When the
+ * email doesn't match any Moodle account (a raiser with no account), there
+ * is no such id, so the email is kept as a fallback identifier and
+ * GET /users/{id} correctly 404s for it.
  */
 class support_api {
 
@@ -30,6 +34,9 @@ class support_api {
 
     /** @var string X-Nexus-Agent header value, for logging/attribution */
     protected static $agent;
+
+    /** @var array<string,string> email => resolved user_id, cached per request */
+    protected static $emailidcache = [];
 
     const RATE_LIMIT_PER_MINUTE = 60;
     const MAX_PAGE_SIZE = 100;
@@ -973,6 +980,25 @@ class support_api {
     // Shape mappers
     // ------------------------------------------------------------------
 
+    /**
+     * Resolve a ticket's raiser email to the matching Moodle {user}.id, so
+     * Ticket.user_id is in the same id space as GET /users/{id} - without
+     * this, the Nexus's "follow a ticket to its user" step always 404s,
+     * because (int)"jane@example.com" casts to 0 in dispatch()'s route
+     * handling. Falls back to the email itself when no account matches
+     * (e.g. a ticket raised by someone with no account); GET /users/{id}
+     * then correctly 404s for that case, since there's no real user record.
+     * Cached per request since one page of tickets often repeats emails.
+     */
+    protected static function resolve_user_id(string $email): string {
+        if (array_key_exists($email, self::$emailidcache)) {
+            return self::$emailidcache[$email];
+        }
+        global $DB;
+        $userid = $DB->get_field('user', 'id', ['email' => $email, 'deleted' => 0]);
+        return self::$emailidcache[$email] = $userid ? (string)$userid : $email;
+    }
+
     protected static function ticket_to_nexus(\stdClass $ticket): array {
         return [
             'id' => (string)$ticket->id,
@@ -980,7 +1006,7 @@ class support_api {
             'status' => self::map_status_out($ticket->status),
             'priority' => $ticket->priority ?: 'normal',
             'channel' => self::map_channel_out($ticket->source),
-            'user_id' => $ticket->email,
+            'user_id' => self::resolve_user_id($ticket->email),
             'user_email' => $ticket->email,
             'assignee' => $ticket->assignee ?: null,
             'created_at' => self::iso8601($ticket->timecreated),
