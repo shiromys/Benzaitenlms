@@ -153,7 +153,7 @@ if ($curlError || $httpStatus < 200 || $httpStatus >= 300) {
 
 $supportInboxToken = getenv('SUPPORTINBOX_WSTOKEN');
 if (!empty($supportInboxToken)) {
-    $wsUrl = 'https://api.benzaitenlms.com/webservice/rest/server.php?' . http_build_query([
+    $wsUrl = 'https://backend-staging-31e62607.up.railway.app/webservice/rest/server.php?' . http_build_query([
         'wstoken' => $supportInboxToken,
         'wsfunction' => 'local_supportinbox_submit_message',
         'moodlewsrestformat' => 'json',
