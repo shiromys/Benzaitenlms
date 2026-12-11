@@ -741,10 +741,12 @@ class support_api {
             return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
         }
 
-        $sql = "SELECT p.id, p.amount, p.currency, p.gateway, p.timecreated, c.fullname AS coursename
+        $sql = "SELECT p.id, p.amount, p.currency, p.gateway, p.timecreated, c.fullname AS coursename,
+                       ue.status AS enrolstatus, ue.timeend AS enroltimeend
                   FROM {payments} p
              LEFT JOIN {enrol} e ON e.id = p.itemid
              LEFT JOIN {course} c ON c.id = e.courseid
+             LEFT JOIN {user_enrolments} ue ON ue.enrolid = e.id AND ue.userid = p.userid
                  WHERE p.userid = :userid
               ORDER BY p.timecreated DESC";
         $rows = $DB->get_records_sql($sql, ['userid' => $userid]);
@@ -754,6 +756,7 @@ class support_api {
         // plus a one-off change, a refund reissued differently, etc.).
         $totals = [];
         $purchases = [];
+        $items = [];
         $lastpaymentat = null;
         foreach ($rows as $row) {
             $cur = $row->currency ?: 'USD';
@@ -770,6 +773,30 @@ class support_api {
                 'purchased_at' => self::iso8601($row->timecreated),
             ];
 
+            // ue.status: 0 = ENROL_USER_ACTIVE, 1 = ENROL_USER_SUSPENDED. No
+            // enrolment row at all (null) means the enrolment itself is gone
+            // (e.g. the enrol method was deleted) - treat that the same as
+            // expired, since access can no longer be confirmed. There's no
+            // "refunded"/"pending"/"past_due" signal anywhere in core
+            // {payments}, so those statuses are never produced here.
+            if ($row->enrolstatus === null || (int)$row->enrolstatus === 1) {
+                $itemstatus = 'expired';
+            } elseif ($row->enroltimeend && (int)$row->enroltimeend < time()) {
+                $itemstatus = 'expired';
+            } else {
+                $itemstatus = 'active';
+            }
+            $items[] = [
+                'name' => $row->coursename !== null ? $row->coursename : '(deleted course)',
+                'type' => 'course',
+                'status' => $itemstatus,
+                'price' => (string)number_format((float)$row->amount, 2, '.', ''),
+                'currency' => $cur,
+                'period' => 'one_time',
+                'purchased_at' => self::iso8601($row->timecreated),
+                'expires_at' => $row->enroltimeend ? self::iso8601($row->enroltimeend) : null,
+            ];
+
             if ($lastpaymentat === null || $row->timecreated > $lastpaymentat) {
                 $lastpaymentat = $row->timecreated;
             }
@@ -777,6 +804,7 @@ class support_api {
 
         $haspurchases = count($rows) > 0;
         $mostrecent = $haspurchases ? reset($rows) : null;
+        $billingcurrency = $mostrecent ? ($mostrecent->currency ?: 'USD') : 'USD';
 
         // Only gateway ever seen on this site is Stripe, which is always
         // a card payment; mapped generically in case another gateway is
@@ -795,14 +823,18 @@ class support_api {
             'next_renewal_at' => null,
             'current_period_end' => null,
             'amount_due' => '0.00',
-            'currency' => $mostrecent ? $mostrecent->currency : 'USD',
+            'currency' => $billingcurrency,
             'payment_method_type' => $methodtype,
             'billing_admin_url' => $CFG->wwwroot . '/local/paymentlog/index.php',
+            // --- New in Nexus v4.1 addendum section 3 (required for us,
+            // since every purchase here is per-course, not a plan) ---
+            'items' => $items,
+            'last_payment_at' => $lastpaymentat !== null ? self::iso8601($lastpaymentat) : null,
+            'total_paid' => (string)number_format($totals[$billingcurrency]['total_spent'] ?? 0.0, 2, '.', ''),
             // --- Extra fields (not part of the standard shape) ---
             'totals' => array_values($totals),
             'purchase_count' => count($rows),
             'courses_purchased' => $purchases,
-            'last_payment_at' => $lastpaymentat !== null ? self::iso8601($lastpaymentat) : null,
         ]];
     }
 
@@ -849,6 +881,18 @@ class support_api {
                 'invoice_number' => null,
                 'description' => $coursename !== null ? ($coursename . ' course purchase') : 'Course purchase',
                 'failure_reason' => null,
+                // --- New in Nexus v4.1 addendum section 4 ---
+                'item_name' => $coursename,
+                'item_type' => 'course',
+                'payment_method_type' => ($row->gateway === 'stripe') ? 'card' : 'other',
+                'document_number' => null,
+                // Honest 'not_applicable': nothing in this stack (Moodle
+                // core payments, local_quickbuy) sends a receipt or invoice
+                // email, so there's no real send status to report.
+                'receipt_status' => 'not_applicable',
+                'receipt_sent_at' => null,
+                'invoice_sent_at' => null,
+                'sent_to' => null,
                 // --- Extra fields (not part of the standard shape) ---
                 'course' => $coursename,
                 'gateway' => $row->gateway,
