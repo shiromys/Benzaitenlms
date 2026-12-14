@@ -637,12 +637,22 @@ class support_api {
         // Curated event -> (spec type, safe plain-English summary). Only
         // these event types are ever surfaced; everything else Moodle logs
         // is left out rather than dumped raw, per section 7's "no private
-        // content" rule and section 4's "agree the list of event types".
+        // content" rule and section 4's "agree the list of event types" /
+        // "so every click is not recorded as an event". Page-by-page quiz
+        // navigation, dashboard views and category views are deliberately
+        // excluded as noise; quiz submission, certificate issuance and
+        // course completion are included as genuine "key actions" (section
+        // 4's own phrase) support staff actually ask about. Approved with
+        // the Nexus team.
         $safe = [
-            '\core\event\user_loggedin'     => ['type' => 'sign_in',        'summary' => 'Signed in', 'outcome' => 'success'],
-            '\core\event\user_login_failed' => ['type' => 'sign_in_failed', 'summary' => 'Failed sign-in attempt', 'outcome' => 'failed'],
-            '\core\event\user_created'      => ['type' => 'signup',         'summary' => 'Account created', 'outcome' => 'success'],
-            '\core\event\course_viewed'     => ['type' => 'action',         'summary' => 'Viewed a course', 'outcome' => 'success'],
+            '\core\event\user_loggedin'          => ['type' => 'sign_in',        'summary' => 'Signed in', 'outcome' => 'success'],
+            '\core\event\user_login_failed'      => ['type' => 'sign_in_failed', 'summary' => 'Failed sign-in attempt', 'outcome' => 'failed'],
+            '\core\event\user_created'           => ['type' => 'signup',         'summary' => 'Account created', 'outcome' => 'success'],
+            '\core\event\course_viewed'          => ['type' => 'action',         'summary' => 'Viewed a course', 'outcome' => 'success'],
+            '\core\event\course_completed'       => ['type' => 'action',         'summary' => 'Completed a course', 'outcome' => 'success'],
+            '\mod_quiz\event\attempt_submitted'  => ['type' => 'action',         'summary' => 'Submitted a quiz attempt', 'outcome' => 'success'],
+            '\mod_customcert\event\certificate_issued' => ['type' => 'action',   'summary' => 'Issued a certificate', 'outcome' => 'success'],
+            '\core\event\user_enrolment_created' => ['type' => 'action',         'summary' => 'Enrolled in a course', 'outcome' => 'success'],
         ];
 
         $eventnames = array_keys($safe);
@@ -657,7 +667,7 @@ class support_api {
 
         list($insql, $inparams) = $DB->get_in_or_equal($eventnames, SQL_PARAMS_NAMED, 'ev');
 
-        $sql = "SELECT id, eventname, timecreated
+        $sql = "SELECT id, eventname, timecreated, objectid, courseid
                   FROM {logstore_standard_log}
                  WHERE userid = :userid AND timecreated >= :floor AND eventname {$insql}";
         $params = array_merge(['userid' => $userid, 'floor' => $fromts], $inparams);
@@ -680,12 +690,36 @@ class support_api {
         $items = [];
         foreach ($rows as $row) {
             $meta = $safe[$row->eventname];
+            $summary = $meta['summary'];
+            $area = null;
+
+            // Certificate issuance: name the course and include the actual
+            // certificate number (customcert_issues.code - the same
+            // verification code printed on the certificate itself, so this
+            // isn't exposing anything the student can't already see), so
+            // support doesn't have to open the app just to read this back.
+            if ($row->eventname === '\mod_customcert\event\certificate_issued'
+                    && $DB->get_manager()->table_exists('customcert_issues')) {
+                $issue = $DB->get_record_sql(
+                    "SELECT ci.code, c.fullname AS coursename
+                       FROM {customcert_issues} ci
+                       JOIN {customcert} cc ON cc.id = ci.customcertid
+                       JOIN {course} c ON c.id = cc.course
+                      WHERE ci.id = ?",
+                    [$row->objectid]
+                );
+                if ($issue) {
+                    $summary = 'Issued a certificate (certificate #' . $issue->code . ')';
+                    $area = $issue->coursename;
+                }
+            }
+
             $items[] = [
                 'id' => 'log_' . $row->id,
                 'type' => $meta['type'],
                 'occurred_at' => self::iso8601($row->timecreated),
-                'summary' => $meta['summary'],
-                'area' => null,
+                'summary' => $summary,
+                'area' => $area,
                 'outcome' => $meta['outcome'],
                 'device' => null,
                 'country' => null,
