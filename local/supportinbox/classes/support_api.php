@@ -651,7 +651,7 @@ class support_api {
             '\core\event\course_viewed'          => ['type' => 'action',         'summary' => 'Viewed a course', 'outcome' => 'success'],
             '\core\event\course_completed'       => ['type' => 'action',         'summary' => 'Completed a course', 'outcome' => 'success'],
             '\mod_quiz\event\attempt_submitted'  => ['type' => 'action',         'summary' => 'Submitted a quiz attempt', 'outcome' => 'success'],
-            '\mod_customcert\event\certificate_issued' => ['type' => 'action',   'summary' => 'Issued a certificate', 'outcome' => 'success'],
+            '\mod_customcert\event\issue_created' => ['type' => 'action',        'summary' => 'Issued a certificate', 'outcome' => 'success'],
             '\core\event\user_enrolment_created' => ['type' => 'action',         'summary' => 'Enrolled in a course', 'outcome' => 'success'],
         ];
 
@@ -698,7 +698,7 @@ class support_api {
             // verification code printed on the certificate itself, so this
             // isn't exposing anything the student can't already see), so
             // support doesn't have to open the app just to read this back.
-            if ($row->eventname === '\mod_customcert\event\certificate_issued'
+            if ($row->eventname === '\mod_customcert\event\issue_created'
                     && $DB->get_manager()->table_exists('customcert_issues')) {
                 $issue = $DB->get_record_sql(
                     "SELECT ci.code, c.fullname AS coursename
@@ -1116,6 +1116,17 @@ class support_api {
 
     protected static function user_to_nexus(\stdClass $user): array {
         global $CFG;
+
+        // Nexus v4.2 addendum: local_quickbuy auto-creates a real {user} row
+        // at the moment someone buys without an account, with the literal
+        // placeholder firstname/lastname 'New'/'Learner' - the exact same
+        // check local_quickbuy itself uses internally to know an account is
+        // still pending setup. Once they finish setup, those fields get
+        // overwritten with their real name on this same user id, so there's
+        // no id change to track - previous_ids is never needed here.
+        $isguest = strtolower(trim($user->firstname)) === 'new'
+                && strtolower(trim($user->lastname)) === 'learner';
+
         return [
             'id' => (string)$user->id,
             'name' => fullname($user),
@@ -1130,6 +1141,9 @@ class support_api {
             'last_active_at' => $user->lastaccess ? self::iso8601($user->lastaccess) : null,
             'admin_url' => $CFG->wwwroot . '/user/editadvanced.php?id=' . $user->id . '&course=1',
             'email_verified' => (bool)$user->confirmed,
+            // --- New in Nexus v4.2 addendum ---
+            'account_type' => $isguest ? 'guest' : 'registered',
+            'is_guest' => $isguest,
         ];
     }
 
