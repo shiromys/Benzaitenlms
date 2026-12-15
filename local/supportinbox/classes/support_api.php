@@ -976,9 +976,59 @@ class support_api {
             if (class_exists('\core_completion\progress')) {
                 $percent = \core_completion\progress::get_course_progress_percentage($course, $userid);
             }
+
+            // Nexus v4-spec example: Progress table needs last_activity too,
+            // not just percent_complete - see {user_lastaccess}.
+            $lastaccess = $DB->get_field('user_lastaccess', 'timeaccess', [
+                'userid' => $userid,
+                'courseid' => $course->id,
+            ]);
+
             $progressrows[] = [
                 'course' => $course->fullname,
                 'percent_complete' => $percent !== null ? round($percent) . '%' : 'n/a',
+                'last_activity' => $lastaccess ? self::iso8601($lastaccess) : null,
+            ];
+        }
+
+        // New: Quiz results section, per the spec's own worked example
+        // (quiz / score / date / result).
+        $quizrows = [];
+        $quizattempts = $DB->get_records_sql(
+            "SELECT qg.id, qg.quiz, qg.grade, qg.timemodified,
+                    q.name AS quizname, q.grade AS maxgrade, q.course AS courseid,
+                    c.fullname AS coursename,
+                    gi.id AS gradeitemid, gi.gradepass,
+                    gg.finalgrade
+               FROM {quiz_grades} qg
+               JOIN {quiz} q ON q.id = qg.quiz
+               JOIN {course} c ON c.id = q.course
+          LEFT JOIN {grade_items} gi ON gi.itemmodule = 'quiz'
+                                     AND gi.iteminstance = q.id
+                                     AND gi.courseid = q.course
+          LEFT JOIN {grade_grades} gg ON gg.itemid = gi.id AND gg.userid = qg.userid
+              WHERE qg.userid = ?
+           ORDER BY qg.timemodified DESC",
+            [$userid]
+        );
+        foreach ($quizattempts as $qa) {
+            $result = 'n/a';
+            $status = 'info';
+            if ($qa->gradeitemid !== null && $qa->gradepass > 0 && $qa->finalgrade !== null) {
+                if ((float)$qa->finalgrade >= (float)$qa->gradepass) {
+                    $result = 'pass';
+                    $status = 'ok';
+                } else {
+                    $result = 'fail';
+                    $status = 'error';
+                }
+            }
+            $quizrows[] = [
+                'quiz' => $qa->quizname . ' (' . $qa->coursename . ')',
+                'score' => round($qa->grade) . '/' . round($qa->maxgrade),
+                'date' => self::iso8601($qa->timemodified),
+                'result' => $result,
+                'status' => $status,
             ];
         }
 
@@ -1006,8 +1056,24 @@ class support_api {
                     'columns' => [
                         ['key' => 'course', 'label' => 'Course'],
                         ['key' => 'percent_complete', 'label' => 'Percent complete'],
+                        ['key' => 'last_activity', 'label' => 'Last activity'],
                     ],
                     'rows' => $progressrows,
+                ],
+            ],
+            [
+                'id' => 'quizresults',
+                'title' => 'Quiz results',
+                'layout' => 'table',
+                'admin_url' => null,
+                'data' => [
+                    'columns' => [
+                        ['key' => 'quiz', 'label' => 'Quiz'],
+                        ['key' => 'score', 'label' => 'Score'],
+                        ['key' => 'date', 'label' => 'Date'],
+                        ['key' => 'result', 'label' => 'Result'],
+                    ],
+                    'rows' => $quizrows,
                 ],
             ],
         ]]];
@@ -1035,6 +1101,7 @@ class support_api {
             'sections' => [
                 ['id' => 'enrollments', 'title' => 'Course access and enrollments', 'layout' => 'table'],
                 ['id' => 'progress', 'title' => 'Progress', 'layout' => 'table'],
+                ['id' => 'quizresults', 'title' => 'Quiz results', 'layout' => 'table'],
             ],
             'ticket_categories' => [],
             'admin_url' => $CFG->wwwroot . '/admin/',
