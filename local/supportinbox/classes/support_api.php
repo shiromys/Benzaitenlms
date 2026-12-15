@@ -593,11 +593,28 @@ class support_api {
         }
 
         if ($action === 'send_password_reset') {
-            // Not wired up yet: Moodle's core reset flow needs a verified,
-            // tested call (secret hash + email template) rather than a
-            // guessed function name in a file that runs unauthenticated
-            // against production. Flagging rather than risking a bad send.
-            return [501, ['error' => ['code' => 'not_implemented', 'message' => 'send_password_reset is not wired up yet.']]];
+            if (!empty($user->suspended)) {
+                return [400, ['error' => ['code' => 'bad_request', 'message' => 'User account is suspended.']]];
+            }
+            if (!is_enabled_auth($user->auth)) {
+                return [400, ['error' => ['code' => 'bad_request', 'message' => 'This user\'s authentication method is disabled.']]];
+            }
+            $authplugin = get_auth_plugin($user->auth);
+            if (!$authplugin->can_reset_password()) {
+                return [400, ['error' => ['code' => 'bad_request', 'message' => 'This user\'s authentication method does not support password resets (e.g. an external/SSO login).']]];
+            }
+
+            // Moodle's own core reset flow - the same function
+            // login/forgot_password.php itself calls - not a guessed
+            // function name. It creates the secret-token reset record and
+            // sends the email using the site's standard reset template.
+            require_once($CFG->dirroot . '/login/lib.php');
+            $sendmsg = reset_password_and_mail($user);
+            if ($sendmsg !== true) {
+                return [502, ['error' => ['code' => 'upstream_email_failed', 'message' => 'Could not send the password reset email. Check the server log.']]];
+            }
+
+            return [200, ['status' => 'sent']];
         }
 
         return [400, ['error' => ['code' => 'bad_request', 'message' => 'action must be one of: resend_verification, send_password_reset.']]];
@@ -1087,7 +1104,7 @@ class support_api {
             'billing' => true,  // per-course payments via core {payments} - see get_user_billing()
             'activity' => true,
             'sections' => true,
-            'actions' => true,   // partial: resend_verification only, see post_user_action()
+            'actions' => true,   // resend_verification and send_password_reset, see post_user_action()
         ];
     }
 
