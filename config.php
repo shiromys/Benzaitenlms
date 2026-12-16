@@ -12,7 +12,19 @@ $CFG->dbuser    = '${MYSQLUSER}';
 $CFG->dbpass    = '${MYSQLPASSWORD}';
 $CFG->prefix    = 'mdl_';
 $CFG->dboptions = array(
-    'dbpersist'   => 1,
+    // Found 2026-12-16: persistent connections (dbpersist=1) get silently
+    // dropped by Railway's managed MySQL after a period of idle time. A
+    // PHP-FPM worker that picks up a request after a gap (any infrequent
+    // request — a webhook, a cron job hitting a worker that's been idle)
+    // reuses the dead connection and the first query on it fails with a
+    // generic "Error reading from database" (dml_read_exception). Frequent
+    // interactive page loads rarely hit this because the connection never
+    // sits idle long enough to be dropped — that's why only the sporadic
+    // Stripe webhook calls were failing while every other page worked.
+    // Disabling persistence makes PHP-FPM open a fresh connection per
+    // request instead of risking a stale one. Slightly more connection
+    // overhead per request, but reliable regardless of traffic gaps.
+    'dbpersist'   => 0,
     'dbport'      => '${MYSQLPORT}',
     'dbsocket'    => '',
     'dbcollation' => 'utf8mb4_unicode_ci',
