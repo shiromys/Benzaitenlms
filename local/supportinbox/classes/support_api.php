@@ -892,68 +892,149 @@ class support_api {
     protected static function get_user_billing_events(int $userid): array {
         global $DB;
 
-        if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+        $user = $DB->get_record('user', ['id' => $userid, 'deleted' => 0]);
+        if (!$user) {
             return [404, ['error' => ['code' => 'not_found', 'message' => 'User not found.']]];
         }
 
         $limit = min(self::MAX_PAGE_SIZE, max(1, (int)(self::query('limit') ?: self::DEFAULT_PAGE_SIZE)));
         $cursor = self::query('cursor');
 
-        $sql = "SELECT p.id, p.amount, p.currency, p.gateway, p.component, p.timecreated,
-                       c.fullname AS coursename
-                  FROM {payments} p
-             LEFT JOIN {enrol} e ON e.id = p.itemid
-             LEFT JOIN {course} c ON c.id = e.courseid
-                 WHERE p.userid = :userid";
-        $params = ['userid' => $userid];
-
-        if ($cursor !== null && $cursor !== '') {
-            $sql .= " AND p.id < :cursor";
-            $params['cursor'] = (int)$cursor;
-        }
-        $sql .= " ORDER BY p.id DESC";
-
-        $rows = $DB->get_records_sql($sql, $params, 0, $limit + 1);
-        $rows = array_values($rows);
-        $hasmore = count($rows) > $limit;
-        $rows = array_slice($rows, 0, $limit);
+        // Completed payments: core {payments}, same as before. Ids are left
+        // exactly as they were (plain numeric strings) so existing cursors
+        // from before the merge below still work.
+        $paysql = "SELECT p.id, p.amount, p.currency, p.gateway, p.component, p.timecreated,
+                          c.fullname AS coursename
+                     FROM {payments} p
+                LEFT JOIN {enrol} e ON e.id = p.itemid
+                LEFT JOIN {course} c ON c.id = e.courseid
+                    WHERE p.userid = :userid
+                 ORDER BY p.timecreated DESC";
+        $payrows = $DB->get_records_sql($paysql, ['userid' => $userid]);
 
         $items = [];
-        foreach ($rows as $row) {
+        foreach ($payrows as $row) {
             $coursename = $row->coursename !== null ? $row->coursename : null;
             $items[] = [
-                'id' => (string)$row->id,
-                // --- Required by Nexus v4 section 4 ---
-                'type' => 'payment_succeeded',
-                'occurred_at' => self::iso8601($row->timecreated),
-                'amount' => (string)number_format((float)$row->amount, 2, '.', ''),
-                'currency' => $row->currency,
-                'status' => 'paid',
-                'invoice_number' => null,
-                'description' => $coursename !== null ? ($coursename . ' course purchase') : 'Course purchase',
-                'failure_reason' => null,
-                // --- New in Nexus v4.1 addendum section 4 ---
-                'item_name' => $coursename,
-                'item_type' => 'course',
-                'payment_method_type' => ($row->gateway === 'stripe') ? 'card' : 'other',
-                'document_number' => null,
-                // Honest 'not_applicable': nothing in this stack (Moodle
-                // core payments, local_quickbuy) sends a receipt or invoice
-                // email, so there's no real send status to report.
-                'receipt_status' => 'not_applicable',
-                'receipt_sent_at' => null,
-                'invoice_sent_at' => null,
-                'sent_to' => null,
-                // --- Extra fields (not part of the standard shape) ---
-                'course' => $coursename,
-                'gateway' => $row->gateway,
-                'source' => $row->component,
+                'sortkey' => (int)$row->timecreated,
+                'row' => [
+                    'id' => (string)$row->id,
+                    // --- Required by Nexus v4 section 4 ---
+                    'type' => 'payment_succeeded',
+                    'occurred_at' => self::iso8601($row->timecreated),
+                    'amount' => (string)number_format((float)$row->amount, 2, '.', ''),
+                    'currency' => $row->currency,
+                    'status' => 'paid',
+                    'invoice_number' => null,
+                    'description' => $coursename !== null ? ($coursename . ' course purchase') : 'Course purchase',
+                    'failure_reason' => null,
+                    // --- New in Nexus v4.1 addendum section 4 ---
+                    'item_name' => $coursename,
+                    'item_type' => 'course',
+                    'payment_method_type' => ($row->gateway === 'stripe') ? 'card' : 'other',
+                    'document_number' => null,
+                    // Honest 'not_applicable': nothing in this stack (Moodle
+                    // core payments, local_quickbuy) sends a receipt or invoice
+                    // email, so there's no real send status to report.
+                    'receipt_status' => 'not_applicable',
+                    'receipt_sent_at' => null,
+                    'invoice_sent_at' => null,
+                    'sent_to' => null,
+                    // --- Extra fields (not part of the standard shape) ---
+                    'course' => $coursename,
+                    'gateway' => $row->gateway,
+                    'source' => $row->component,
+                ],
             ];
         }
 
-        $result = ['items' => $items];
-        if ($hasmore) {
-            $result['next_cursor'] = (string)end($rows)->id;
+        // Failed payment attempts: local_paymentlog_events (a separate
+        // plugin's own table, fed directly by a Stripe webhook - core
+        // {payments} never gets a row for a failed attempt at all). That
+        // table has no userid column, only email, so it's matched the same
+        // way guest billing already is. Required by Nexus spec v4 section 4
+        // ("payment_succeeded, payment_failed, refunded") and v4.1 addendum
+        // ("Use payment_succeeded, payment_failed and refunded for
+        // payments"), not a new/custom event type needing Nexus pre-approval.
+        // Guarded with table_exists() since local_paymentlog_events ships
+        // from a different plugin and may not be upgraded everywhere yet.
+        if ($user->email && $DB->get_manager()->table_exists('local_paymentlog_events')) {
+            $failedrows = $DB->get_records_sql(
+                "SELECT id, amount, currency, failurereason, timecreated
+                   FROM {local_paymentlog_events}
+                  WHERE status = 'failed' AND email = :email
+               ORDER BY timecreated DESC",
+                ['email' => $user->email]
+            );
+            foreach ($failedrows as $row) {
+                $items[] = [
+                    'sortkey' => (int)$row->timecreated,
+                    'row' => [
+                        // 'fail_' prefix: local_paymentlog_events has its own
+                        // id space, distinct from {payments}.id - this keeps
+                        // the two from ever colliding once merged.
+                        'id' => 'fail_' . $row->id,
+                        'type' => 'payment_failed',
+                        'occurred_at' => self::iso8601($row->timecreated),
+                        'amount' => $row->amount !== null
+                            ? (string)number_format((float)$row->amount, 2, '.', '')
+                            : null,
+                        'currency' => $row->currency,
+                        'status' => 'failed',
+                        'invoice_number' => null,
+                        'description' => 'Payment attempt failed',
+                        'failure_reason' => $row->failurereason,
+                        'item_name' => null,
+                        'item_type' => 'course',
+                        'payment_method_type' => 'card',
+                        'document_number' => null,
+                        'receipt_status' => 'not_applicable',
+                        'receipt_sent_at' => null,
+                        'invoice_sent_at' => null,
+                        'sent_to' => null,
+                        'course' => null,
+                        'gateway' => 'stripe',
+                        'source' => 'local_paymentlog',
+                    ],
+                ];
+            }
+        }
+
+        // Merge both sources, newest first.
+        usort($items, function ($a, $b) {
+            return $b['sortkey'] <=> $a['sortkey'];
+        });
+
+        // Cursor is an opaque id from a previous page's last item - skip
+        // everything up to and including it in the merged, sorted list. If
+        // it's not found (stale/unknown), fall back to the first page
+        // rather than silently returning nothing.
+        if ($cursor !== null && $cursor !== '') {
+            $skipping = true;
+            $filtered = [];
+            foreach ($items as $entry) {
+                if ($skipping) {
+                    if ($entry['row']['id'] === $cursor) {
+                        $skipping = false;
+                    }
+                    continue;
+                }
+                $filtered[] = $entry;
+            }
+            if (!$skipping) {
+                $items = $filtered;
+            }
+        }
+
+        $hasmore = count($items) > $limit;
+        $items = array_slice($items, 0, $limit);
+        $rows = array_map(function ($entry) {
+            return $entry['row'];
+        }, $items);
+
+        $result = ['items' => $rows];
+        if ($hasmore && !empty($rows)) {
+            $result['next_cursor'] = end($rows)['id'];
         }
         return [200, $result];
     }
