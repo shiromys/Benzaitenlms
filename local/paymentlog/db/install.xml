@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<XMLDB PATH="local/paymentlog/db" VERSION="2026121601" COMMENT="XMLDB file for module local/paymentlog">
+  <TABLES>
+    <TABLE NAME="local_paymentlog_events" COMMENT="Every Stripe payment attempt (succeeded or failed), fed by a dedicated webhook — independent of core {payments}, which only ever records successful deliveries.">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="stripeeventid" TYPE="char" LENGTH="255" NOTNULL="true" COMMENT="Stripe event id (evt_...) — unique, used for webhook-retry idempotency"/>
+        <FIELD NAME="eventtype" TYPE="char" LENGTH="100" NOTNULL="true" COMMENT="e.g. checkout.session.completed, payment_intent.payment_failed"/>
+        <FIELD NAME="status" TYPE="char" LENGTH="20" NOTNULL="true" COMMENT="completed | failed"/>
+        <FIELD NAME="stripeobjectid" TYPE="char" LENGTH="255" NOTNULL="false" COMMENT="checkout session / payment intent / charge id"/>
+        <FIELD NAME="email" TYPE="char" LENGTH="255" NOTNULL="false"/>
+        <FIELD NAME="customername" TYPE="char" LENGTH="255" NOTNULL="false"/>
+        <FIELD NAME="courseid" TYPE="int" LENGTH="10" NOTNULL="false"/>
+        <FIELD NAME="amount" TYPE="number" LENGTH="10" DECIMALS="2" NOTNULL="false"/>
+        <FIELD NAME="currency" TYPE="char" LENGTH="10" NOTNULL="false"/>
+        <FIELD NAME="failurereason" TYPE="text" NOTNULL="false"/>
+        <FIELD NAME="rawevent" TYPE="text" NOTNULL="false" COMMENT="Full JSON payload, kept for debugging/audit"/>
+        <FIELD NAME="timecreated" TYPE="int" LENGTH="10" NOTNULL="true"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="stripeeventid" UNIQUE="true" FIELDS="stripeeventid"/>
+        <INDEX NAME="status" UNIQUE="false" FIELDS="status"/>
+      </INDEXES>
+    </TABLE>
+  </TABLES>
+</XMLDB>
