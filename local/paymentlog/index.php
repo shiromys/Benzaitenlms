@@ -68,8 +68,35 @@ $totals = $DB->get_records_sql($totalssql);
 // comment for the Stripe-side setup this depends on.
 $failedtable = $DB->get_manager()->table_exists('local_paymentlog_events');
 $failed = [];
+$paymentlogdebugerror = null;
 if ($failedtable) {
-    $failed = $DB->get_records('local_paymentlog_events', ['status' => 'failed'], 'timecreated DESC', '*', 0, 100);
+    try {
+        $failed = $DB->get_records('local_paymentlog_events', ['status' => 'failed'], 'timecreated DESC', '*', 0, 100);
+    } catch (\Throwable $e) {
+        // Temporary (2026-12-16): the CLI test returned the row correctly,
+        // but the web request was showing empty — this catch plus the
+        // ?debug=1 block below exist only to surface what differs in the
+        // real request context. Remove once resolved.
+        $paymentlogdebugerror = $e->getMessage() . ' | ' . (property_exists($e, 'debuginfo') ? $e->debuginfo : '');
+    }
+}
+
+// TEMPORARY debug block (2026-12-16) — visit ?debug=1 to see raw diagnostics.
+// Remove once the failed-payments display mismatch is resolved.
+if (optional_param('debug', 0, PARAM_BOOL)) {
+    echo $OUTPUT->header();
+    echo html_writer::tag('pre', s(
+        "failedtable=" . var_export($failedtable, true) . "\n" .
+        "count(failed)=" . count($failed) . "\n" .
+        "error=" . var_export($paymentlogdebugerror, true) . "\n" .
+        "raw get_records_sql test:\n" .
+        var_export($DB->get_records_sql(
+            "SELECT * FROM {local_paymentlog_events} WHERE status = :status ORDER BY timecreated DESC",
+            ['status' => 'failed']
+        ), true)
+    ));
+    echo $OUTPUT->footer();
+    die();
 }
 
 echo $OUTPUT->header();
