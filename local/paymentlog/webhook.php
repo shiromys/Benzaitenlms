@@ -24,6 +24,20 @@
      PAYMENTLOG_STRIPE_WEBHOOK_SECRET = whsec_...
      (copy from THIS webhook destination's own "Signing secret" in Stripe —
      it is different from whatever secret paygw_stripe's destination uses)
+
+   IMPORTANT (found 2026-12-16): this endpoint must NEVER let an exception
+   escape uncaught. A properly-signed request (unlike a hand-rolled curl
+   test) reaches the $DB calls below, and Moodle has no page context set up
+   here — if something throws (a transient DB hiccup, a schema mismatch,
+   anything), Moodle's *global* exception handler takes over and renders
+   the full site homepage instead of clean JSON, while still sending a
+   plain 404 status no matter what actually failed. That looked exactly
+   like "the endpoint doesn't exist" from Stripe's side even though the
+   file was present and working — it wasn't a routing problem, it was an
+   uncaught exception in the DB lookup below. Everything from here on is
+   wrapped so that can never happen again: any failure becomes a clean
+   JSON response with an honest status code, and a 500 tells Stripe to
+   retry automatically rather than Stripe concluding the endpoint is dead.
    ===================================================================== */
 
 define('NO_MOODLE_COOKIES', true);
@@ -31,18 +45,28 @@ require_once(__DIR__ . '/../../config.php');
 
 header('Content-Type: application/json');
 
-$payload   = file_get_contents('php://input');
-$sigHeader = $_SERVER['HTTP_STRIPE_SIGNATURE'] ?? '';
-$secret    = getenv('PAYMENTLOG_STRIPE_WEBHOOK_SECRET');
-
-if (empty($secret)) {
-    http_response_code(500);
-    echo json_encode(['ok' => false, 'error' => 'PAYMENTLOG_STRIPE_WEBHOOK_SECRET not configured.']);
+function local_paymentlog_fail(int $httpcode, string $error, ?\Throwable $e = null): void {
+    if ($e) {
+        error_log('local_paymentlog webhook error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
+    }
+    http_response_code($httpcode);
+    echo json_encode(['ok' => false, 'error' => $error]);
     exit;
 }
 
-// ---- Verify Stripe's signature manually (no Stripe SDK vendored here) ----
-function local_paymentlog_verify_signature(string $payload, string $sigHeader, string $secret): bool {
+// Everything below is wrapped — no exception, from any cause, is allowed
+// to escape this script and fall through to Moodle's page renderer.
+try {
+    $payload   = file_get_contents('php://input');
+    $sigHeader = $_SERVER['HTTP_STRIPE_SIGNATURE'] ?? '';
+    $secret    = getenv('PAYMENTLOG_STRIPE_WEBHOOK_SECRET');
+
+    if (empty($secret)) {
+        local_paymentlog_fail(500, 'PAYMENTLOG_STRIPE_WEBHOOK_SECRET not configured.');
+    }
+
+    // ---- Verify Stripe's signature manually (no Stripe SDK vendored here) ----
+    $verified = false;
     $parts = [];
     foreach (explode(',', $sigHeader) as $part) {
         $kv = explode('=', $part, 2);
@@ -50,99 +74,96 @@ function local_paymentlog_verify_signature(string $payload, string $sigHeader, s
             $parts[$kv[0]][] = $kv[1];
         }
     }
-    if (empty($parts['t']) || empty($parts['v1'])) {
-        return false;
-    }
-    $signedPayload = $parts['t'][0] . '.' . $payload;
-    $expected = hash_hmac('sha256', $signedPayload, $secret);
-    foreach ($parts['v1'] as $candidate) {
-        if (hash_equals($expected, $candidate)) {
-            return true;
+    if (!empty($parts['t']) && !empty($parts['v1'])) {
+        $signedPayload = $parts['t'][0] . '.' . $payload;
+        $expected = hash_hmac('sha256', $signedPayload, $secret);
+        foreach ($parts['v1'] as $candidate) {
+            if (hash_equals($expected, $candidate)) {
+                $verified = true;
+                break;
+            }
         }
     }
-    return false;
-}
 
-if (!local_paymentlog_verify_signature($payload, $sigHeader, $secret)) {
-    http_response_code(400);
-    echo json_encode(['ok' => false, 'error' => 'Invalid Stripe signature.']);
-    exit;
-}
+    if (!$verified) {
+        local_paymentlog_fail(400, 'Invalid Stripe signature.');
+    }
 
-$event = json_decode($payload, true);
-if (!is_array($event) || empty($event['type']) || empty($event['id'])) {
-    http_response_code(400);
-    echo json_encode(['ok' => false, 'error' => 'Malformed event.']);
-    exit;
-}
+    $event = json_decode($payload, true);
+    if (!is_array($event) || empty($event['type']) || empty($event['id'])) {
+        local_paymentlog_fail(400, 'Malformed event.');
+    }
 
-// ---- Map event type -> our status ------------------------------------------
-$statusmap = [
-    'checkout.session.completed'               => 'completed',
-    'checkout.session.async_payment_succeeded' => 'completed',
-    'checkout.session.async_payment_failed'    => 'failed',
-    'payment_intent.payment_failed'            => 'failed',
-    'charge.failed'                            => 'failed',
-];
+    // ---- Map event type -> our status ------------------------------------------
+    $statusmap = [
+        'checkout.session.completed'               => 'completed',
+        'checkout.session.async_payment_succeeded' => 'completed',
+        'checkout.session.async_payment_failed'    => 'failed',
+        'payment_intent.payment_failed'            => 'failed',
+        'charge.failed'                            => 'failed',
+    ];
 
-$eventtype = $event['type'];
-if (!isset($statusmap[$eventtype])) {
-    // Not an event we track (e.g. customer.subscription.updated) — ack and ignore.
-    http_response_code(200);
-    echo json_encode(['ok' => true, 'ignored' => true]);
-    exit;
-}
+    $eventtype = $event['type'];
+    if (!isset($statusmap[$eventtype])) {
+        // Not an event we track (e.g. customer.subscription.updated) — ack and ignore.
+        http_response_code(200);
+        echo json_encode(['ok' => true, 'ignored' => true]);
+        exit;
+    }
 
-$status = $statusmap[$eventtype];
-$object = $event['data']['object'] ?? [];
+    $status = $statusmap[$eventtype];
+    $object = $event['data']['object'] ?? [];
 
-global $DB;
+    global $DB;
 
-// Idempotency: Stripe retries on any non-2xx/timeout, so a duplicate event
-// id must never create a second row.
-if ($DB->record_exists('local_paymentlog_events', ['stripeeventid' => $event['id']])) {
-    http_response_code(200);
-    echo json_encode(['ok' => true, 'duplicate' => true]);
-    exit;
-}
+    // Idempotency: Stripe retries on any non-2xx/timeout, so a duplicate event
+    // id must never create a second row. If this read itself fails (the
+    // original bug), we now fall into the catch block below instead of
+    // crashing out to Moodle's page renderer.
+    if ($DB->record_exists('local_paymentlog_events', ['stripeeventid' => $event['id']])) {
+        http_response_code(200);
+        echo json_encode(['ok' => true, 'duplicate' => true]);
+        exit;
+    }
 
-// Field extraction differs slightly by object type (checkout.session vs
-// payment_intent vs charge) — pull what's present, leave the rest null
-// rather than failing the whole webhook over one missing field.
-// NOTE: $object['metadata']['courseid'] assumes local_quickbuy/enrol_fee set
-// a 'courseid' metadata key on the Checkout Session — confirm the actual key
-// name against that plugin's checkout-creation code before relying on this
-// column; until verified, treat courseid here as best-effort, not authoritative.
-$email         = $object['customer_details']['email'] ?? $object['receipt_email'] ?? $object['billing_details']['email'] ?? null;
-$name          = $object['customer_details']['name'] ?? null;
-$amount        = isset($object['amount_total']) ? $object['amount_total'] / 100
-               : (isset($object['amount']) ? $object['amount'] / 100 : null);
-$currency      = $object['currency'] ?? null;
-$objectid      = $object['id'] ?? null;
-$courseid      = $object['metadata']['courseid'] ?? null;
-$failurereason = $object['last_payment_error']['message'] ?? ($object['failure_message'] ?? null);
+    // Field extraction differs slightly by object type (checkout.session vs
+    // payment_intent vs charge) — pull what's present, leave the rest null
+    // rather than failing the whole webhook over one missing field.
+    // CONFIRMED from a real payment_intent.payment_failed payload
+    // (2026-12-16): Checkout's metadata key is 'itemid', NOT 'courseid'.
+    $email         = $object['customer_details']['email'] ?? $object['receipt_email']
+                   ?? $object['billing_details']['email'] ?? null;
+    $name          = $object['customer_details']['name'] ?? null;
+    $amount        = isset($object['amount_total']) ? $object['amount_total'] / 100
+                   : (isset($object['amount']) ? $object['amount'] / 100 : null);
+    $currency      = $object['currency'] ?? null;
+    $objectid      = $object['id'] ?? null;
+    $courseid      = $object['metadata']['itemid'] ?? null;
+    $failurereason = $object['last_payment_error']['message'] ?? ($object['failure_message'] ?? null);
 
-$record = new stdClass();
-$record->stripeeventid  = $event['id'];
-$record->eventtype      = $eventtype;
-$record->status         = $status;
-$record->stripeobjectid = $objectid;
-$record->email          = $email;
-$record->customername   = $name;
-$record->courseid       = $courseid ? (int) $courseid : null;
-$record->amount         = $amount;
-$record->currency       = $currency;
-$record->failurereason  = $failurereason;
-$record->rawevent       = $payload;
-$record->timecreated    = time();
+    $record = new stdClass();
+    $record->stripeeventid  = $event['id'];
+    $record->eventtype      = $eventtype;
+    $record->status         = $status;
+    $record->stripeobjectid = $objectid;
+    $record->email          = $email;
+    $record->customername   = $name;
+    $record->courseid       = $courseid ? (int) $courseid : null;
+    $record->amount         = $amount;
+    $record->currency       = $currency;
+    $record->failurereason  = $failurereason;
+    $record->rawevent       = $payload;
+    $record->timecreated    = time();
 
-try {
     $DB->insert_record('local_paymentlog_events', $record);
-} catch (\dml_exception $e) {
-    // Race with a concurrent retry of the same event — safe to ignore,
-    // the unique index already protects us from a duplicate row.
-    error_log('local_paymentlog webhook insert race: ' . $e->getMessage());
-}
 
-http_response_code(200);
-echo json_encode(['ok' => true]);
+    http_response_code(200);
+    echo json_encode(['ok' => true]);
+
+} catch (\Throwable $e) {
+    // Catch-all: a DB hiccup, a schema mismatch, anything at all. 500 tells
+    // Stripe this was a transient server failure and it should retry —
+    // which is the honest signal, unlike the 404 Moodle's own handler would
+    // have produced for the exact same underlying problem.
+    local_paymentlog_fail(500, 'Internal error — see server logs.', $e);
+}
