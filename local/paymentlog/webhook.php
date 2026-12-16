@@ -47,7 +47,16 @@ header('Content-Type: application/json');
 
 function local_paymentlog_fail(int $httpcode, string $error, ?\Throwable $e = null): void {
     if ($e) {
-        error_log('local_paymentlog webhook error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
+        // Moodle's dml_read_exception::getMessage() returns a generic
+        // localized string ("Error reading from database") regardless of
+        // what actually went wrong — the real driver-level error (e.g. the
+        // literal MySQL error text, or a PHP TypeError/schema mismatch
+        // message for other exception types) is in ->debuginfo. Logging
+        // only getMessage() previously hid the real cause; log both.
+        $debuginfo = property_exists($e, 'debuginfo') ? (string) $e->debuginfo : '(no debuginfo property)';
+        error_log('local_paymentlog webhook error: ' . get_class($e) . ': ' . $e->getMessage()
+            . ' | debuginfo: ' . $debuginfo
+            . "\n" . $e->getTraceAsString());
     }
     http_response_code($httpcode);
     echo json_encode(['ok' => false, 'error' => $error]);
